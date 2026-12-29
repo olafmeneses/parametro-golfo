@@ -1,0 +1,322 @@
+"""Ordered single-device training adapted from EduardGilM, cauce@849233b (Apache-2.0).
+
+Example: .venv/bin/python -m experimentos.train --width 640 --hasta-pct 5 --salida resultados/d640
+Repeat with --hasta-pct 10 to continue the same full WSD trajectory.
+"""
+import argparse
+import hashlib
+import json
+import math
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import torch
+from huggingface_hub import hf_hub_download
+
+if __package__:
+    from .budget import MAX_ROWS, ROW_TOKENS, budget
+    from .modeling import LEXICAL, MOE, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
+    from .optim import Optim
+else:
+    from budget import MAX_ROWS, ROW_TOKENS, budget
+    from modeling import LEXICAL, MOE, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
+    from optim import Optim
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = "rubenfb23/parametro-golfo-train"
+REV = "afaac338583a34e7437504a26f2bfb12f7424285"
+SHARD_ROWS = 500_000
+SHA = (
+    "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766",
+    "5245348d055dec3adbf7cadacd0bdfcdd2fb10540199445fef756f55de42087a",
+    "b98679d00b9703affa381d80e31a738f94112782619ec86282370cdb29259db7",
+    "05645d7d2afe9f467242ebf4f2cdf2cbb3f4788e9776c73b170ffc4c84ef1de9",
+)
+LANGS = ("es", "ca", "gl", "eu")
+PROXY = (100000, 100512)
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=4)
+def shard(index):
+    path = hf_hub_download(DATA, f"data/train-{index:05d}-of-00004.parquet", repo_type="dataset", revision=REV)
+    if digest(path) != SHA[index]:
+        raise ValueError(f"Bad digest for shard {index}")
+    parquet = pq.ParquetFile(path)
+    if parquet.metadata.num_rows != SHARD_ROWS:
+        raise ValueError(f"Bad row count for shard {index}")
+    return parquet
+
+
+def row_groups(start, end):
+    """Read only intersecting row groups. Absolute offsets include preceding shards."""
+    if not 0 <= start < end <= MAX_ROWS:
+        raise ValueError("Invalid training interval")
+    cursor = start
+    for index in range(start//SHARD_ROWS, (end-1)//SHARD_ROWS + 1):
+        parquet = shard(index)
+        base = index * SHARD_ROWS
+        for group in range(parquet.num_row_groups):
+            size = parquet.metadata.row_group(group).num_rows
+            lo, hi = max(start, base), min(end, base+size)
+            if lo < hi:
+                if lo != cursor:
+                    raise ValueError("Discontinuous Parquet rows")
+                table = parquet.read_row_group(group, columns=["tokens", "lang"]).slice(lo-base, hi-lo)
+                col = table["tokens"].combine_chunks()
+                if col.null_count or not (col.value_lengths().to_numpy() == ROW_TOKENS+1).all():
+                    raise ValueError("Expected 1,001 token IDs per row")
+                rows = torch.from_numpy(col.flatten().to_numpy().astype("int32")).view(hi-lo, ROW_TOKENS+1)
+                langs = torch.tensor([LANGS.index(x) for x in table["lang"].to_pylist()])
+                yield lo, rows, langs
+                cursor = hi
+            base += size
+            if base >= end:
+                break
+    if cursor != end:
+        raise ValueError("Truncated Parquet input")
+
+
+def batches(start, end, batch):
+    if (end-start) % batch:
+        raise ValueError("Partial global batch")
+    carry = None
+    cursor = start
+    for offset, rows, langs in row_groups(start, end):
+        if carry is not None:
+            offset -= len(carry[0])
+            rows = torch.cat((carry[0], rows))
+            langs = torch.cat((carry[1], langs))
+        if offset != cursor:
+            raise ValueError("Unexpected global row offset")
+        used = len(rows)//batch * batch
+        for i in range(0, used, batch):
+            yield cursor, rows[i:i+batch], langs[i:i+batch]
+            cursor += batch
+        carry = (rows[used:], langs[used:]) if used < len(rows) else None
+    if cursor != end or carry is not None:
+        raise ValueError("Incomplete batch stream")
+
+
+def pack(rows, context):
+    # Shift before pairing: y[999] is row 0's final target, never row 1's first input.
+    return rows[:, :-1].reshape(-1, context), rows[:, 1:].reshape(-1, context)
+
+
+def loss_weights(langs, strength, context):
+    if strength == 0:
+        return None
+    ratios = torch.tensor([4/7, 2., 2., 2.], device=langs.device)
+    weights = 1 + strength * (ratios[langs] - 1)
+    return weights[:, None].expand(-1, ROW_TOKENS).reshape(-1, context)
+
+
+@torch.no_grad()
+def proxy_eval(model, ema, consumed, micro):
+    """No updates, no router penalty, no reuse of the window once training enters it."""
+    if consumed > PROXY[0]:
+        raise ValueError("Proxy window has already been reached")
+    _, rows, langs = next(batches(*PROXY, PROXY[1]-PROXY[0]))
+    counts = langs.bincount(minlength=4) * ROW_TOKENS
+    if not counts.all():
+        raise ValueError("Proxy does not cover all languages")
+    with torch.device("meta"):
+        averaged = CauceNext(model.config)
+    averaged.load_state_dict(ema, assign=True)
+    device, context = model.device, model.config.context
+    result = dict(rows=list(PROXY), trained_rows=consumed, tokens=dict(zip(LANGS, counts.tolist())))
+    was_training = model.training
+    try:
+        for name, net in (("raw", model.eval()), ("ema", averaged.eval())):
+            losses = []
+            for chunk in rows.split(micro):
+                x, y = pack(chunk.to(device, dtype=torch.long), context)
+                with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+                    nll, _ = net.token_nll(x, y)
+                losses.append(nll.view(-1, ROW_TOKENS).sum(1, dtype=torch.float64))
+            bits = torch.cat(losses).cpu() / math.log(2)
+            by_lang = [bits[langs == i].sum().item()/n for i, n in enumerate(counts.tolist())]
+            result[name] = dict(bits_per_token=dict(zip(LANGS, by_lang)),
+                                weighted_bits_per_token=.4*by_lang[0] + .2*sum(by_lang[1:]))
+    finally:
+        model.train(was_training)
+    return result
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def restore(out, recipe, model, opt):
+    resume, log = out/"resume.pt", out/"log.jsonl"
+    step, elapsed = 0, 0.
+    if resume.exists():
+        saved = torch.load(resume, map_location="cpu", mmap=True, weights_only=True)
+        if saved["recipe"] != recipe:
+            raise ValueError("Incompatible recipe or source changes")
+        step, elapsed = saved["step"], saved["elapsed"]
+        if not 0 < step <= recipe["plan"]["steps"] or saved["next_row"] != step*opt.batch:
+            raise ValueError("Incompatible resume row offset")
+        model.load_state_dict(saved["model"])
+        opt.load_state_dict(saved["optim"])
+    if log.exists() and log.stat().st_size:
+        last = json.loads(log.read_text().splitlines()[-1])
+        if (last["step"], last["next_row"]) != (step, step*opt.batch):
+            raise ValueError("Log disagrees with resume step or row")
+    elif step:
+        raise ValueError("Missing resume log")
+    return step, elapsed
+
+
+def train(args):
+    config = CauceNextConfig(width=args.width, layers=args.layers, heads=args.heads, ffn=args.ffn,
+                             context=args.ctx, lexical=args.lexical, moe=args.moe, experts=args.experts,
+                             topk=args.topk, expert_width=args.expert_width,
+                             value_residual=args.value_residual, qk_group=args.qk_group)
+    batch = (25 if args.ctx == 1000 else 24) if args.batch is None else args.batch
+    cuda = args.device == "cuda"
+    compile_blocks = cuda and not args.sin_compilar
+    micro = args.micro if args.micro is not None else (batch if compile_blocks and args.ctx == 1000 else
+                                                     (2 if args.ctx == 2000 else math.gcd(batch, 5)))
+    if batch < 1 or micro < 1 or batch % micro or (micro*ROW_TOKENS) % args.ctx:
+        raise ValueError("Microbatch must divide batch and contain whole sequences (counts are rows)")
+    if not 0 <= args.lang_weight <= 1 or not 0 < args.hasta_pct <= 100:
+        raise ValueError("Invalid language interpolation or stop percentage")
+    torch.manual_seed(args.semilla)
+    # Preflight on meta so invalid configurations cannot allocate GPU memory or fetch data.
+    with torch.device("meta"):
+        skeleton = CauceNext(config)
+        plan = budget(skeleton, Optim(skeleton, batch, args.tile), args.steps)
+    steps = plan["steps"]
+    stop = args.hasta if args.hasta is not None else math.floor(steps*args.hasta_pct/100)
+    if not 1 <= stop <= steps:
+        raise ValueError("Stop outside planned trajectory")
+    print(json.dumps(plan), flush=True)
+    if args.dry_run:
+        return
+    official_tokenizer()
+    out = args.salida
+    out.mkdir(exist_ok=True, parents=True)
+    recipe = dict(plan=plan, model=json.loads(config.to_json_string(use_diff=False)), micro=micro,
+                  seed=args.semilla, tile=args.tile, scaled_ema=args.scaled_ema, lang_weight=args.lang_weight,
+                  compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
+                  torch=str(torch.__version__), data=DATA, revision=REV, shards=list(SHA),
+                  tokenizer=TOKENIZER_SHA, proxy=list(PROXY), precision="bf16" if cuda else "fp32",
+                  code={f: digest(Path(__file__).with_name(f)) for f in ("train.py", "modeling.py", "optim.py", "budget.py")})
+    if (out/"resumen.json").exists():
+        raise FileExistsError("Run already completed")
+    if (out/"receta.json").exists() and json.loads((out/"receta.json").read_text()) != recipe:
+        raise ValueError("Output directory belongs to another recipe")
+    model = CauceNext(config).to(args.device).train()
+    opt = Optim(model, batch, args.tile, args.scaled_ema, args.semilla)
+    if budget(model, opt, steps) != plan:
+        raise ValueError("Instantiated model differs from preflight budget")
+    start, elapsed = restore(out, recipe, model, opt)
+    if start >= stop:
+        raise ValueError("Stop must follow the saved step")
+    if compile_blocks:
+        for layer in model.layers:
+            layer.compile(dynamic=False)
+    write_json(out/"receta.json", recipe)
+    cuts = {v["step"]: int(p) for p, v in plan["cuts"].items()}
+    t0 = time.monotonic() - elapsed
+    with (out/"log.jsonl").open("a", buffering=1) as log:
+        loader = batches
+        try:
+            from resultados.research.perf_stage import CACHE as MMAP_CACHE, ROWS as MMAP_ROWS, mapped_batches
+            if MMAP_CACHE.is_dir() and stop*batch <= 2*MMAP_ROWS:
+                loader = mapped_batches
+        except ImportError:
+            pass
+        stream = loader(start*batch, stop*batch, batch)
+        for i, (offset, rows, langs) in zip(range(start, stop), stream, strict=True):
+            if offset != i*batch or len(rows) != batch:
+                raise ValueError("Unexpected training row offset")
+            step = i+1
+            model.zero_grad(set_to_none=True)
+            loss = torch.zeros((), device=args.device)
+            rows = rows.to(args.device, dtype=torch.long, non_blocking=True)
+            weights = loss_weights(langs.to(args.device), args.lang_weight, args.ctx)
+            for j in range(0, batch, micro):
+                x, y = pack(rows[j:j+micro], args.ctx)
+                first = j*ROW_TOKENS//args.ctx
+                w = None if weights is None else weights[first:first+len(x)]
+                with torch.autocast(args.device, torch.bfloat16, enabled=cuda):
+                    part = model.objective(x, y, w) * (micro/batch)
+                part.backward()
+                loss += part.detach()
+            grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            lr = opt.step(i, steps)
+            checkpoint = step in cuts or step == stop
+            if step <= 3 or step % 25 == 0 or checkpoint:
+                if cuda:
+                    torch.cuda.synchronize()
+                elapsed = time.monotonic() - t0
+                rec = dict(step=step, next_row=step*batch, tokens=step*batch*ROW_TOKENS,
+                           loss=loss.item(), grad=grad.item(), lr=lr, seconds=elapsed,
+                           vram_gib=torch.cuda.max_memory_allocated()/2**30 if cuda else 0.)
+                line = json.dumps(rec, allow_nan=False)
+                print(line, file=log)
+                print(line, flush=True)
+            if checkpoint:
+                name = f"ck_{cuts[step]:03d}" if step in cuts else f"prueba_{step}"
+                tmp = out/(name + ".tmp")
+                model.save_hf(tmp, opt.ema)
+                tmp.rename(out/name)
+                torch.save(dict(recipe=recipe, model=model.state_dict(), optim=opt.state_dict(),
+                                step=step, next_row=step*batch, elapsed=elapsed), out/"resume.tmp")
+                (out/"resume.tmp").replace(out/"resume.pt")
+                if not args.no_proxy and step*batch <= PROXY[0]:
+                    result = proxy_eval(model, opt.ema, step*batch, min(micro, 8))
+                    write_json(out/name/"proxy_eval.json", result)
+                    write_json(out/"proxy_eval.json", result)
+                    print(json.dumps(result), flush=True)
+                t0 = time.monotonic() - elapsed
+    if stop == steps:
+        peak = max(json.loads(line)["vram_gib"] for line in (out/"log.jsonl").read_text().splitlines())
+        write_json(out/"resumen.json", dict(**recipe, seconds=elapsed, gpu_hours=elapsed/3600 if cuda else 0.,
+                                            tokens_per_second=plan["tokens"]/elapsed, peak_gib=peak))
+
+
+def parser():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--width", type=int, default=768)
+    ap.add_argument("--layers", type=int, default=12)
+    ap.add_argument("--heads", type=int)
+    ap.add_argument("--ffn", type=int)
+    ap.add_argument("--ctx", type=int, choices=(1000, 2000), default=1000)
+    ap.add_argument("--lexical", choices=LEXICAL, default="single")
+    ap.add_argument("--moe", choices=MOE, default="none")
+    ap.add_argument("--experts", type=int)
+    ap.add_argument("--topk", type=int)
+    ap.add_argument("--expert-width", type=int)
+    ap.add_argument("--value-residual", action="store_true")
+    ap.add_argument("--qk-group", type=int, default=0, help="Heads per Q/K group, 0 keeps fused Muon")
+    ap.add_argument("--tile", type=int, default=0)
+    ap.add_argument("--scaled-ema", action="store_true")
+    ap.add_argument("--lang-weight", type=float, default=0.)
+    ap.add_argument("--batch", type=int, help="Original rows/update (25, or 24 at context 2000)")
+    ap.add_argument("--micro", type=int, help="Original rows/microbatch, even at context 2000")
+    ap.add_argument("--steps", type=int, help="Full WSD plan, subject to both guards")
+    stop = ap.add_mutually_exclusive_group()
+    stop.add_argument("--hasta-pct", type=float, default=100.)
+    stop.add_argument("--hasta", type=int, help="Absolute stop step, keeping the full WSD plan")
+    ap.add_argument("--semilla", type=int, default=101)
+    ap.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--sin-compilar", action="store_true")
+    ap.add_argument("--no-proxy", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Print budget without allocating weights or loading data")
+    ap.add_argument("--salida", type=Path, default=ROOT/"resultados/experimentos/cauce-next")
+    return ap
+
+
+if __name__ == "__main__":
+    train(parser().parse_args())
