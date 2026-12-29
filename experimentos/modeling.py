@@ -12,7 +12,7 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerF
 from transformers.modeling_outputs import CausalLMOutput
 
 TOKENIZER_SHA = "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55"
-LEXICAL = ("single", "two_bank_bigram", "two_bank_bi_tri")
+LEXICAL = ("single", "two_bank_bigram", "two_bank_bi_tri", "four_bank")
 MOE = ("none", "shared_top1", "shared_topk")
 
 
@@ -29,9 +29,15 @@ class CauceNextConfig(PretrainedConfig):
     attribute_map = dict(width="hidden_size", layers="num_hidden_layers", heads="num_attention_heads",
                          ffn="intermediate_size", context="max_position_embeddings")
 
+    @property
+    def packed_experts(self):
+        # The large-bank recipe routes blocks 2,3,5,6,... and uses AdamW on experts.
+        return self.moe == "shared_topk" and self.experts >= 64
+
     def __init__(self, width=768, layers=12, heads=None, ffn=None, context=1000,
                  lexical="single", moe="none", experts=None, topk=None, expert_width=None,
-                 value_residual=False, qk_group=0, **kw):
+                 value_residual=False, qk_group=0, suffix_gate=False,
+                 local_window=0, global_every=4, **kw):
         width = kw.pop("hidden_size", width)
         layers = kw.pop("num_hidden_layers", layers)
         heads = kw.pop("num_attention_heads", heads)
@@ -45,6 +51,8 @@ class CauceNextConfig(PretrainedConfig):
             raise ValueError("Unknown lexical or MoE mode")
         if min(width, layers, heads, ffn) < 1 or width != heads * 64 or context not in (1000, 2000):
             raise ValueError("Expected positive dimensions, 64 channels per head and context 1000 or 2000")
+        if not 0 <= local_window <= context or global_every < 1:
+            raise ValueError("Invalid local window or global layer interval")
         if qk_group < 0 or (qk_group and heads % qk_group):
             raise ValueError("Q/K group size must divide the number of heads")
         if moe != "none":
@@ -68,6 +76,8 @@ class CauceNextConfig(PretrainedConfig):
         self.lexical, self.moe = lexical, moe
         self.experts, self.topk, self.expert_width = experts, topk, expert_width
         self.value_residual, self.qk_group = value_residual, qk_group
+        self.suffix_gate = suffix_gate
+        self.local_window, self.global_every = local_window, global_every
         self.head_dim = self.pointer = 64
 
 
@@ -80,16 +90,87 @@ def rotate(x, cos, sin):
     return torch.cat((a*cos - b*sin, b*cos + a*sin), -1)
 
 
+def _hash16(key, seed):
+    # SplitMix64 finalizer. Signed int64 multiplication wraps, mask logical shifts.
+    x = key ^ seed
+    x = (x ^ ((x >> 30) & ((1 << 34) - 1))) * -4658895280553007687
+    x = (x ^ ((x >> 27) & ((1 << 37) - 1))) * -7723592293110705685
+    x = x ^ ((x >> 31) & ((1 << 33) - 1))
+    return (x >> 48) & 65535
+
+
+def _previous(ids, eos):
+    return F.pad(ids[:, :-1], (1, 0), value=eos).masked_fill(ids.eq(eos), eos)
+
+
 def addresses(ids, mode, eos=1):
-    prev = F.pad(ids[:, :-1], (1, 0), value=eos).masked_fill(ids.eq(eos), eos)
+    prev = _previous(ids, eos)
+    if mode == "four_bank":
+        older = _previous(prev, eos)
+        pair = prev.long() * 16384 + ids
+        triple = (older.long() << 28) + pair
+        quad = (_previous(older, eos).long() << 42) + triple
+        return tuple(_hash16(key, seed) for seed, key in enumerate((pair, pair, triple, quad), 101))
     first = (prev * 64513) ^ (ids * 92821)
     if mode == "single":
         return first % 65536
     second = (prev * 104729) ^ (ids * 130363)
     if mode == "two_bank_bi_tri":
-        older = F.pad(prev[:, :-1], (1, 0), value=eos).masked_fill(prev.eq(eos), eos)
+        older = _previous(prev, eos)
         second = second ^ (older * 81799)
     return first % 131072, second % 131072
+
+
+def suffix_matches(ids, vocab_size, eos=1):
+    """Longest exact 2..6-gram and its last two observed continuations in this document.
+
+    Refine integer equivalence classes by one token per pass. Stable sorting
+    orders each class by time. Only equality and predecessors are observable,
+    never the numeric class IDs. Storage is linear in the supplied window.
+    """
+    valid = ids.ne(eos)
+    rank = (~valid).cumsum(1) * vocab_size + ids
+    length = torch.zeros_like(rank)
+    latest = second = torch.full_like(rank, -1)
+    for n in range(2, min(6, ids.size(1)) + 1):
+        valid = valid & F.pad(valid[:, :-1], (1, 0))
+        key = (F.pad(rank[:, :-1], (1, 0)) * vocab_size + ids).masked_fill(~valid, -1)
+        keys, pos = key.sort(dim=1, stable=True)
+        changed = F.pad(keys[:, 1:] != keys[:, :-1], (1, 0), value=True)
+        rank = torch.empty_like(key).scatter_(1, pos, changed.cumsum(1))
+        # A previous occurrence ending at j has a known successor j+1 <= t.
+        first = F.pad(pos[:, :-1] + 1, (1, 0), value=-1).masked_fill(changed, -1)
+        other = F.pad(first[:, :-1], (1, 0), value=-1).masked_fill(changed, -1)
+        first = torch.empty_like(key).scatter_(1, pos, first)
+        other = torch.empty_like(key).scatter_(1, pos, other)
+        hit = valid & first.ge(0)
+        length = torch.where(hit, n, length)
+        latest = torch.where(hit, first, latest)
+        second = torch.where(hit, other, second)
+    return length, latest, second
+
+
+class SuffixGate(nn.Module):
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.linear = nn.Linear(8, 1)
+
+    def forward(self, ids, copy, gate):
+        with torch.no_grad():
+            length, latest, second = suffix_matches(ids, self.vocab_size)
+            two = second.ge(0)
+            # Duplicate a lone continuation so averaging the two slots gives it unit mass.
+            a = ids.gather(1, latest.clamp_min(0))
+            b = ids.gather(1, torch.where(two, second, latest).clamp_min(0))
+            proposed = (ids[:, None, :] == a[..., None]) | (ids[:, None, :] == b[..., None])
+            mass = (copy * proposed).sum(-1)
+            entropy = torch.special.entr(copy).sum(-1)
+            distance = torch.arange(ids.size(1), device=ids.device) - latest + 1
+            features = torch.stack((length / 6, two, two & a.eq(b), distance.float().log1p(),
+                                    gate.sigmoid(), mass, copy.amax(-1), entropy), -1)
+        score = self.linear(features.to(self.linear.weight.dtype)).squeeze(-1).float() - 4
+        return score.masked_fill(length == 0, -torch.inf), torch.stack((a, b), -1)
 
 
 class Block(nn.Module):
@@ -97,16 +178,25 @@ class Block(nn.Module):
         super().__init__()
         d, h = c.width, c.ffn
         self.heads = c.heads
+        self.window = c.local_window if (index + 1) % c.global_every else 0
         self.gate = nn.Parameter(torch.zeros(c.heads**2))
         self.qkv, self.proj = nn.Linear(d, 3*d, False), nn.Linear(d, d, False)
         self.v_gate = nn.Parameter(torch.zeros(c.heads, 1, 1)) if c.value_residual and index else None
         self.router = None
-        if c.moe != "none" and index % 2:
+        self.packed = c.packed_experts
+        dense_period = 3 if self.packed else 2
+        if c.moe != "none" and index % dense_period:
             self.topk = c.topk
             h -= c.topk * c.expert_width
             self.router = nn.Linear(d, c.experts, False)
-            self.expand = nn.ModuleList(nn.Linear(d, c.expert_width, False) for _ in range(c.experts))
-            self.reduce = nn.ModuleList(nn.Linear(c.expert_width, d, False) for _ in range(c.experts))
+            if self.packed:
+                self.expand = nn.Parameter(torch.empty(c.experts, c.expert_width, d))
+                self.reduce = nn.Parameter(torch.empty(c.experts, d, c.expert_width))
+                nn.init.normal_(self.expand, std=.02)
+                nn.init.normal_(self.reduce, std=.02/(2*c.layers)**.5)
+            else:
+                self.expand = nn.ModuleList(nn.Linear(d, c.expert_width, False) for _ in range(c.experts))
+                self.reduce = nn.ModuleList(nn.Linear(c.expert_width, d, False) for _ in range(c.experts))
         self.up, self.down = nn.Linear(d, h, False), nn.Linear(h, d, False)
         self.mix = nn.Parameter(torch.zeros(d))
         self.gain = nn.Parameter(torch.full((self.heads, 1, 1), 1.5))
@@ -129,13 +219,19 @@ class Block(nn.Module):
             offsets = load.cumsum(0, dtype=torch.int32)
 
             def project(y, modules):
-                w = torch.stack([m.weight for m in modules]).to(x.dtype)
+                w = modules if self.packed else torch.stack([m.weight for m in modules])
+                w = w.to(x.dtype)
                 return F.grouped_mm(y.to(w.dtype), w.mT, offs=offsets)
 
             y = project(F.relu(project(inputs, self.expand)).square(), self.reduce)
         else:
             chunks = inputs.split(load.tolist())
-            y = torch.cat([b(F.relu(a(t)).square()) for t, a, b in zip(chunks, self.expand, self.reduce)])
+
+            def project(t, weight):
+                return F.linear(t, weight) if self.packed else weight(t)
+
+            y = torch.cat([project(F.relu(project(t, a)).square(), b)
+                           for t, a, b in zip(chunks, self.expand, self.reduce)])
         balance = (scores.softmax(-1).mean(0) * (len(self.expand)*load / ids.numel())).sum()
         out = torch.empty_like(y).index_copy_(0, order, y).view(x.size(0), self.topk, -1)
         out = out * weights.to(x.dtype).unsqueeze(-1)
@@ -149,7 +245,13 @@ class Block(nn.Module):
         if self.v_gate is not None:
             v = v + self.v_gate.to(v.dtype) * first_v
         q = rotate(q, cos, sin)*self.gain.to(q.dtype)
-        a = F.scaled_dot_product_attention(q, rotate(k, cos, sin), v, is_causal=True)
+        k = rotate(k, cos, sin)
+        if self.window and t > self.window:
+            # Independent causal chunks, including the unpadded final remainder.
+            chunks = zip(*(tensor.split(self.window, dim=2) for tensor in (q, k, v)))
+            a = torch.cat([F.scaled_dot_product_attention(*chunk, is_causal=True) for chunk in chunks], 2)
+        else:
+            a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         u = F.normalize(v, dim=-1)
         a = (a - (a*u).sum(-1, keepdim=True)*u).transpose(1, 2)
         gate = F.linear(z[..., :self.heads], self.gate.view(self.heads, self.heads))
@@ -178,13 +280,27 @@ class CauceNext(PreTrainedModel):
         self.gate = nn.Linear(d, 1, False)
         if c.lexical == "single":
             self.pairs = nn.Embedding(65536, 64)
+        elif c.lexical == "four_bank":
+            self.pairs = nn.ModuleList(nn.Embedding(65536, 16) for _ in range(4))
         else:
             self.pairs = nn.ModuleList(nn.Embedding(131072, 16) for _ in range(2))
-        self.lexproj = nn.Linear(64 if c.lexical == "single" else 32, d, False)
+        self.lexproj = nn.Linear(32 if c.lexical.startswith("two_bank") else 64, d, False)
         self.lexgate = nn.Linear(d, 1, False)
+        self.reinject = nn.ModuleDict()
+        if c.lexical == "four_bank":
+            for i in (4, 8):
+                if i < c.layers:
+                    self.reinject[str(i)] = nn.Linear(d, 1, False)
+        self.suffix = SuffixGate(c.vocab_size) if c.suffix_gate else None
         self.post_init()
+        for gate in self.reinject.values():
+            nn.init.zeros_(gate.weight)
+        if self.suffix is not None:
+            nn.init.zeros_(self.suffix.linear.weight)
+            nn.init.zeros_(self.suffix.linear.bias)
         for layer in self.layers:
-            for proj in (layer.proj, layer.down, *getattr(layer, "reduce", ())):
+            reductions = () if layer.packed else getattr(layer, "reduce", ())
+            for proj in (layer.proj, layer.down, *reductions):
                 nn.init.normal_(proj.weight, std=.02/(2*c.layers)**.5)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.lexgate.weight)
@@ -223,7 +339,9 @@ class CauceNext(PreTrainedModel):
         start = x
         cos, sin = phase.cos().to(x.dtype), phase.sin().to(x.dtype)
         balance, first_v = 0., None
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
+            if str(i) in self.reinject:
+                x = x + self.reinject[str(i)](norm(x)).tanh() * extra
             x, penalty, v = layer(x, start, cos, sin, first_v)
             if self.config.value_residual and first_v is None:
                 first_v = v
@@ -247,6 +365,10 @@ class CauceNext(PreTrainedModel):
             ce = ce_fn(logits, y).view_as(y)
         match = (copy * (ids[:, None, :] == y[:, :, None])).sum(-1)
         logp = torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log())
+        if self.suffix is not None:
+            score, proposed = self.suffix(ids, copy, gate)
+            mass = proposed.eq(y.unsqueeze(-1)).float().mean(-1)
+            logp = torch.logaddexp(F.logsigmoid(-score) + logp, F.logsigmoid(score) + mass.log())
         return -logp, balance
 
     def objective(self, ids, y, weights=None, *, ce_fn=None):
@@ -261,6 +383,10 @@ class CauceNext(PreTrainedModel):
         logits, copy, gate = self.distributions(input_ids)
         prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)
         prob.scatter_add_(-1, input_ids[:, None, :].expand_as(copy), copy * gate.sigmoid().unsqueeze(-1))
+        if self.suffix is not None:
+            score, proposed = self.suffix(input_ids, copy, gate)
+            prob = prob * (-score).sigmoid().unsqueeze(-1)
+            prob.scatter_add_(-1, proposed, (.5 * score.sigmoid()).unsqueeze(-1).expand_as(proposed))
         logp = prob.clamp_min(1e-38).log()
         loss = None if labels is None else F.nll_loss(logp[:, :-1].flatten(0, 1), labels[:, 1:].flatten())
         return CausalLMOutput(loss=loss, logits=logp)

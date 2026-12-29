@@ -2,6 +2,17 @@
 
 Example: .venv/bin/python -m experimentos.train --width 640 --hasta-pct 5 --salida resultados/d640
 Repeat with --hasta-pct 10 to continue the same full WSD trajectory.
+
+For a 960M-target preflight use --width 512 --batch 24 --micro 4 --steps 40000
+--dry-run and combine any of these options:
+  --lexical four_bank --suffix-gate
+  --moe shared_topk --experts 64 --topk 4 --expert-width 112 --tile 64
+  --ctx 2000 --local-window 512 --global-every 4
+
+Hybrid training links adjacent rows only on matching language, source and
+non-EOS boundary ID. The plan charges every pair as linked. For exported
+checkpoints use lm_eval --model hf --model_args
+pretrained=PATH,trust_remote_code=True,prefix_token_id=1 on the local model.
 """
 import argparse
 import hashlib
@@ -9,6 +20,7 @@ import json
 import math
 import time
 from functools import lru_cache, partial
+from itertools import groupby
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -54,7 +66,7 @@ def shard(index):
     return parquet
 
 
-def row_groups(start, end):
+def row_groups(start, end, with_source=False):
     """Read only intersecting row groups. Absolute offsets include preceding shards."""
     if not 0 <= start < end <= MAX_ROWS:
         raise ValueError("Invalid training interval")
@@ -68,12 +80,16 @@ def row_groups(start, end):
             if lo < hi:
                 if lo != cursor:
                     raise ValueError("Discontinuous Parquet rows")
-                table = parquet.read_row_group(group, columns=["tokens", "lang"]).slice(lo-base, hi-lo)
+                columns = ["tokens", "lang"] + (["source"] if with_source else [])
+                table = parquet.read_row_group(group, columns=columns).slice(lo-base, hi-lo)
                 col = table["tokens"].combine_chunks()
                 if col.null_count or not (col.value_lengths().to_numpy() == ROW_TOKENS+1).all():
                     raise ValueError("Expected 1,001 token IDs per row")
                 rows = torch.from_numpy(col.flatten().to_numpy().astype("int32")).view(hi-lo, ROW_TOKENS+1)
                 langs = torch.tensor([LANGS.index(x) for x in table["lang"].to_pylist()])
+                if with_source:
+                    sources = torch.tensor([("web", "wiki").index(x) for x in table["source"].to_pylist()])
+                    langs = torch.stack((langs, sources), dim=1)
                 yield lo, rows, langs
                 cursor = hi
             base += size
@@ -83,23 +99,23 @@ def row_groups(start, end):
         raise ValueError("Truncated Parquet input")
 
 
-def batches(start, end, batch):
+def batches(start, end, batch, with_source=False):
     if (end-start) % batch:
         raise ValueError("Partial global batch")
     carry = None
     cursor = start
-    for offset, rows, langs in row_groups(start, end):
+    for offset, rows, metadata in row_groups(start, end, with_source):
         if carry is not None:
             offset -= len(carry[0])
             rows = torch.cat((carry[0], rows))
-            langs = torch.cat((carry[1], langs))
+            metadata = torch.cat((carry[1], metadata))
         if offset != cursor:
             raise ValueError("Unexpected global row offset")
         used = len(rows)//batch * batch
         for i in range(0, used, batch):
-            yield cursor, rows[i:i+batch], langs[i:i+batch]
+            yield cursor, rows[i:i+batch], metadata[i:i+batch]
             cursor += batch
-        carry = (rows[used:], langs[used:]) if used < len(rows) else None
+        carry = (rows[used:], metadata[used:]) if used < len(rows) else None
     if cursor != end or carry is not None:
         raise ValueError("Incomplete batch stream")
 
@@ -116,6 +132,27 @@ def pack(rows, context):
     return rows[:, :-1].reshape(-1, context), rows[:, 1:].reshape(-1, context)
 
 
+def windows(rows, metadata, micro, context):
+    """Yield ordered row slices and actual context, deciding seams on CPU.
+
+    Hybrid batches carry (language, source). A failed link gives two independent
+    sequences, preserving every shifted target. The budget assumes all links.
+    """
+    if metadata.ndim == 1:
+        for i in range(0, len(rows), micro):
+            yield slice(i, min(i + micro, len(rows))), context
+        return
+    same = (metadata[::2] == metadata[1::2]).all(1)
+    terminal = rows[::2, -1]
+    linked = same & terminal.ne(1) & terminal.eq(rows[1::2, 0])
+    for i in range(0, len(rows), micro):
+        start = i
+        for link, group in groupby(linked[i//2:(i+micro)//2].tolist()):
+            end = start + 2 * len(list(group))
+            yield slice(start, end), context if link else ROW_TOKENS
+            start = end
+
+
 def loss_weights(langs, strength, context):
     if strength == 0:
         return None
@@ -129,7 +166,9 @@ def proxy_eval(model, ema, consumed, micro):
     """No updates, no router penalty, no reuse of the window once training enters it."""
     if consumed > PROXY[0]:
         raise ValueError("Proxy window has already been reached")
-    _, rows, langs = next(batches(*PROXY, PROXY[1]-PROXY[0]))
+    hybrid = model.config.context == 2000 and bool(model.config.local_window)
+    _, rows, metadata = next(batches(*PROXY, PROXY[1]-PROXY[0], with_source=hybrid))
+    langs = metadata[:, 0] if hybrid else metadata
     counts = langs.bincount(minlength=4) * ROW_TOKENS
     if not counts.all():
         raise ValueError("Proxy does not cover all languages")
@@ -142,8 +181,8 @@ def proxy_eval(model, ema, consumed, micro):
     try:
         for name, net in (("raw", model.eval()), ("ema", averaged.eval())):
             losses = []
-            for chunk in rows.split(micro):
-                x, y = pack(chunk.to(device, dtype=torch.long), context)
+            for span, length in windows(rows, metadata, micro, context):
+                x, y = pack(rows[span].to(device, dtype=torch.long), length)
                 with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                     nll, _ = net.token_nll(x, y)
                 losses.append(nll.view(-1, ROW_TOKENS).sum(1, dtype=torch.float64))
@@ -186,7 +225,8 @@ def restore(out, recipe, model, opt):
 def train(args):
     config = CauceNextConfig(width=args.width, layers=args.layers, heads=args.heads, ffn=args.ffn,
                              context=args.ctx, lexical=args.lexical, moe=args.moe, experts=args.experts,
-                             topk=args.topk, expert_width=args.expert_width,
+                             topk=args.topk, expert_width=args.expert_width, suffix_gate=args.suffix_gate,
+                             local_window=args.local_window, global_every=args.global_every,
                              value_residual=args.value_residual, qk_group=args.qk_group)
     batch = (25 if args.ctx == 1000 else 24) if args.batch is None else args.batch
     cuda = args.device == "cuda"
@@ -240,21 +280,25 @@ def train(args):
     cuts = {v["step"]: int(p) for p, v in plan["cuts"].items()}
     t0 = time.monotonic() - elapsed
     with (out/"log.jsonl").open("a", buffering=1) as log:
-        stream = training_batches(start*batch, stop*batch, batch)
-        for i, (offset, rows, langs) in zip(range(start, stop), stream, strict=True):
+        # The mmap prefix lacks source metadata for validating 2k seams.
+        hybrid = args.ctx == 2000 and bool(args.local_window)
+        interval = start*batch, stop*batch, batch
+        stream = batches(*interval, with_source=True) if hybrid else training_batches(*interval)
+        for i, (offset, rows, metadata) in zip(range(start, stop), stream, strict=True):
             if offset != i*batch or len(rows) != batch:
                 raise ValueError("Unexpected training row offset")
             step = i+1
             model.zero_grad(set_to_none=True)
             loss = torch.zeros((), device=args.device)
+            spans = windows(rows, metadata, micro, args.ctx)
+            langs = metadata[:, 0] if hybrid else metadata
             rows = rows.to(args.device, dtype=torch.long, non_blocking=True)
-            weights = loss_weights(langs.to(args.device), args.lang_weight, args.ctx)
-            for j in range(0, batch, micro):
-                x, y = pack(rows[j:j+micro], args.ctx)
-                first = j*ROW_TOKENS//args.ctx
-                w = None if weights is None else weights[first:first+len(x)]
+            weights = loss_weights(langs.to(args.device), args.lang_weight, ROW_TOKENS)
+            for span, length in spans:
+                x, y = pack(rows[span], length)
+                w = None if weights is None else weights[span].reshape_as(x)
                 with torch.autocast(args.device, torch.bfloat16, enabled=cuda):
-                    part = model.objective(x, y, w, ce_fn=ce_fn) * (micro/batch)
+                    part = model.objective(x, y, w, ce_fn=ce_fn) * ((span.stop-span.start)/batch)
                 part.backward()
                 loss += part.detach()
             grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
@@ -298,7 +342,11 @@ def parser():
     ap.add_argument("--ffn", type=int)
     ap.add_argument("--ctx", type=int, choices=(1000, 2000), default=1000)
     ap.add_argument("--lexical", choices=LEXICAL, default="single")
-    ap.add_argument("--moe", choices=MOE, default="none")
+    ap.add_argument("--suffix-gate", action="store_true", help="Mix in exact within-document suffix matches")
+    ap.add_argument("--local-window", type=int, default=0, help="Independent causal chunk length (0 = full)")
+    ap.add_argument("--global-every", type=int, default=4, help="Every Nth block keeps full causal attention")
+    ap.add_argument("--moe", choices=MOE, default="none",
+                    help="shared_topk with >=64 experts uses packed AdamW banks in blocks 2,3,5,6,...")
     ap.add_argument("--experts", type=int)
     ap.add_argument("--topk", type=int)
     ap.add_argument("--expert-width", type=int)

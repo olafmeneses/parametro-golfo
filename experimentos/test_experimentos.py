@@ -1,9 +1,11 @@
 """Offline regression tests. Run with python -m unittest experimentos.test_experimentos -v."""
 import hashlib
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -15,13 +17,13 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 if __package__:
     from . import perf, train
     from .budget import LIMIT, budget
-    from .modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses
+    from .modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses, suffix_matches
     from .optim import Optim, ema_alpha, polar, tiled_polar
 else:
     import perf
     import train
     from budget import LIMIT, budget
-    from modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses
+    from modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses, suffix_matches
     from optim import Optim, ema_alpha, polar, tiled_polar
 
 
@@ -150,6 +152,180 @@ class ModelTests(unittest.TestCase):
                 selected = all_experts.gather(2, ids[..., None].expand(-1, -1, -1, 64))
                 weights = 2*vals.sigmoid() if k == 1 else vals.softmax(-1)
                 torch.testing.assert_close(block.route(x)[0], (selected*weights[..., None]).sum(2))
+
+
+class MoonshotTests(unittest.TestCase):
+    def test_hash_banks_and_reset(self):
+        net = tiny(lexical="four_bank", layers=9)
+        self.assertEqual(sum(p.numel() for p in net.pairs.parameters()), 65536*64)
+        self.assertEqual(list(net.reinject), ["4", "8"])
+        self.assertTrue(all(g.weight.count_nonzero() == 0 for g in net.reinject.values()))
+        ids = torch.tensor([[16383, 200, 400, 900, 1, 5, 6, 7], [5, 6, 7, 9, 1, 5, 6, 7]])
+        banks = addresses(ids, "four_bank")
+        self.assertEqual(len(banks), 4)
+        for i, (bank, order) in enumerate(zip(banks, (2, 2, 3, 4))):
+            torch.testing.assert_close(bank[0, 4:], bank[1, 4:])
+            torch.testing.assert_close(bank[:, :4], addresses(ids[:, :4], "four_bank")[i])
+            # Independent unsigned reference, including overflow in the finalizer.
+            key = 0
+            for token in ids[0, 4-order:4].tolist():
+                key = key*16384 + token
+            key ^= 101+i
+            key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9 % 2**64
+            key = (key ^ (key >> 27)) * 0x94d049bb133111eb % 2**64
+            self.assertEqual(bank[0, 3].item(), (key ^ (key >> 31)) >> 48)
+
+    def test_suffix_matches_online_reference(self):
+        # Include overlaps, disagreement, a third occurrence, long repeats and EOS.
+        ids = torch.tensor([[2, 3, 4, 2, 3, 5, 2, 3, 4, 2, 3, 4, 1, 2, 3, 4],
+                            [6]*10 + [1, 1, 6, 6, 6, 6]])
+        actual = torch.stack(suffix_matches(ids, 32), -1)
+        for i, row in enumerate(ids.tolist()):
+            history, prefix = {}, []
+            for t, token in enumerate(row):
+                if token == 1:
+                    history, prefix = {}, []
+                else:
+                    for n in range(2, min(6, len(prefix)) + 1):
+                        history.setdefault(tuple(prefix[-n:]), []).append(t)
+                    prefix.append(token)
+                expected = [0, -1, -1]
+                for n in range(2, min(6, len(prefix)) + 1):
+                    matches = history.get(tuple(prefix[-n:]), [])
+                    if matches:
+                        expected = [n, matches[-1], matches[-2] if len(matches) > 1 else -1]
+                self.assertEqual(actual[i, t].tolist(), expected)
+
+    def test_suffix_mixture_and_prefix(self):
+        net = tiny(lexical="four_bank", suffix_gate=True, layers=9, vocab_size=32)
+        ids = torch.tensor([[2, 3, 4, 2, 3, 5, 2, 3, 4, 1, 2, 3, 5]])
+        _, copy, gate = net.distributions(ids)
+        score, proposed = net.suffix(ids, copy, gate)
+        self.assertEqual(score[0, 7].item(), -4)
+        self.assertEqual(proposed[0, 7].tolist(), [5, 4])
+        self.assertTrue(score[0, :4].isneginf().all() and score[0, 9:].isneginf().all())
+        labels = ids.roll(-1, 1)
+        nll, _ = net.token_nll(ids, labels)
+        nll.mean().backward()
+        self.assertGreater(net.suffix.linear.weight.grad.abs().sum(), 0)
+        self.assertTrue(all(g.weight.grad.abs().sum() > 0 for g in net.reinject.values()))
+        with torch.no_grad():
+            # Exercise learned feature weights, including pointer statistics.
+            net.suffix.linear.weight.normal_()
+            for g in net.reinject.values():
+                g.weight.normal_()
+            logits = net(ids).logits
+            for target in (labels, torch.full_like(ids, 9)):
+                nll, _ = net.token_nll(ids, target)
+                torch.testing.assert_close(nll, -logits.gather(-1, target[..., None]).squeeze(-1))
+            for t in (1, 5, 8, 12):
+                torch.testing.assert_close(net(ids[:, :t]).logits, logits[:, :t])
+                changed = ids.clone()
+                changed[:, t:] = 3
+                torch.testing.assert_close(net(changed).logits[:, :t], logits[:, :t])
+
+    def test_packed_dispatch_and_optimizer(self):
+        net = tiny(moe="shared_topk", experts=64, topk=4, expert_width=128, ffn=640, layers=4)
+        self.assertEqual([i for i, b in enumerate(net.layers, 1) if b.router is not None], [2, 3])
+        block = net.layers[1]
+        opt = Optim(net, tile=64)
+        adam = {id(p): (g["peak"], g["weight_decay"]) for g in opt.adam.param_groups for p in g["params"]}
+        for p in (block.expand, block.reduce, block.router.weight):
+            self.assertEqual(adam[id(p)], (.0014, .1))
+        self.assertNotIn(id(block.up.weight), adam)
+        for x in (torch.randn(2, 7, 64), torch.ones(2, 7, 64)):
+            # Full reference evaluates even empty experts, dispatch should agree exactly.
+            hidden = torch.einsum("btd,efd->btef", x, block.expand).relu().square()
+            dense = torch.einsum("btef,edf->bted", hidden, block.reduce)
+            scores, idx = block.router(x).topk(4)
+            selected = dense.gather(2, idx.unsqueeze(-1).expand(-1, -1, -1, 64))
+            expected = (selected * scores.softmax(-1).unsqueeze(-1)).sum(2)
+            torch.testing.assert_close(block.route(x)[0], expected)
+
+    @torch.no_grad()
+    def test_hybrid_attention_and_global_pointer(self):
+        net = tiny(context=2000, layers=3, local_window=512, global_every=3, vocab_size=32)
+        self.assertEqual([b.window for b in net.layers], [512, 512, 0])
+        ids = torch.randint(2, 32, (1, 2000))
+        ids[0, 1800] = 1
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+        with patch("torch.nn.functional.scaled_dot_product_attention", wraps=sdpa) as calls:
+            copy = net.distributions(ids)[1]
+        self.assertEqual([call.args[0].size(2) for call in calls.call_args_list], [512, 512, 512, 464]*2+[2000])
+        self.assertTrue(all(call.kwargs == {"is_causal": True} for call in calls.call_args_list))
+        self.assertGreater(copy[0, 1799, 0], 0)
+        self.assertEqual(copy[0, 1800:, :1800].count_nonzero(), 0)
+        self.assertEqual(copy.triu(1).count_nonzero(), 0)
+        logits = net(ids).logits
+        for t in (512, 1000, 1537):
+            changed = ids.clone()
+            changed[:, t:] = 1
+            torch.testing.assert_close(net(changed).logits[:, :t], logits[:, :t])
+            torch.testing.assert_close(net(ids[:, :t]).logits, logits[:, :t])
+
+    def test_combined_backward_and_hf(self):
+        net = tiny(context=2000, layers=3, local_window=512, global_every=3, lexical="four_bank",
+                   suffix_gate=True, moe="shared_topk", experts=64, topk=4, expert_width=112,
+                   ffn=512, vocab_size=32)
+        ids = torch.randint(2, 12, (1, 2000))
+        ids[:, :12] = torch.tensor([2, 3, 4]*4)
+        x, y = ids[:, :-1], ids[:, 1:]
+        nll, penalty = net.token_nll(x, y)
+        (nll.mean() + .001*penalty).backward()
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters()))
+        opt = Optim(net, batch=24, tile=64)
+        with torch.no_grad(), tempfile.TemporaryDirectory() as folder:
+            torch.testing.assert_close(net(ids, labels=ids).loss, nll.mean())
+            opt.step(0, 40000)
+            logits = net.eval()(ids).logits
+            torch.testing.assert_close(logits.exp().sum(-1), torch.ones_like(ids, dtype=torch.float))
+            torch.testing.assert_close(net(ids[:, :1100]).logits, logits[:, :1100])
+            net.save_hf(folder, opt.ema)
+            loaded = AutoModelForCausalLM.from_pretrained(folder, trust_remote_code=True, local_files_only=True)
+            self.assertEqual(loaded.config.max_position_embeddings, 2000)
+            self.assertEqual(loaded.config.local_window, 512)
+            torch.testing.assert_close(loaded(ids).logits, logits)
+
+    def test_hybrid_training_seams(self):
+        rows = torch.full((12, 1001), 3)
+        metadata = torch.zeros(12, 2, dtype=torch.long)
+        metadata[3, 0] = 1  # language
+        metadata[5, 1] = 1  # source
+        rows[7, 0] = 4     # unrelated row
+        rows[8, -1] = rows[9, 0] = 1  # EOS, even though IDs agree
+        spans = list(train.windows(rows, metadata, 6, 2000))
+        self.assertEqual(spans, [(slice(0, 2), 2000), (slice(2, 6), 1000),
+                                 (slice(6, 10), 1000), (slice(10, 12), 2000)])
+        targets = torch.cat([train.pack(rows[s], t)[1].reshape(-1, 1000) for s, t in spans])
+        torch.testing.assert_close(targets, rows[:, 1:])
+
+    def test_dry_runs(self):
+        lexical = "--lexical four_bank --suffix-gate"
+        hybrid = "--ctx 2000 --local-window 512 --global-every 4"
+        moe = "--moe shared_topk --experts 64 --topk 4 --tile 64 --expert-width "
+        base = "--device cpu --dry-run --width 512 --batch 24 --micro 4 --steps 40000 "
+        for memory, context, width in ((True, False, 0), (False, True, 0), (False, False, 112),
+                                       (False, False, 128), (True, True, 112), (True, True, 128)):
+            flags = " ".join((lexical if memory else "", hybrid if context else "", moe+str(width) if width else ""))
+            with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
+                train.train(train.parser().parse_args((base + flags).split()))
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["tokens"], 960_000_000)
+                parts = plan["per_step"]
+                active = 50_995_552 + (2*512 + 9 if memory else 0)
+                if width:
+                    active += 8*512*64
+                    self.assertEqual(plan["parameters"], active + 8*2*512*width*(64-4))
+                    self.assertEqual(parts["combine"], 6*8*3*512*24000)
+                self.assertEqual(plan["flops_6ad"], 6*active*plan["tokens"])
+                self.assertEqual(plan["expanded"], sum(parts.values())*40000)
+                self.assertLessEqual(max(plan["flops_6ad"], plan["expanded"]), LIMIT)
+                if context:
+                    pairs = 9*(3*512*513 + 464*465) + 3*2000*2001
+                    self.assertEqual(parts["attention"], 6*512*12*pairs)
+                    self.assertEqual(parts["pointer"], 6*64*2000*24000)
+        with self.assertRaisesRegex(ValueError, "Outside budget"):
+            train.train(train.parser().parse_args((base + "--ctx 2000").split()))
 
 
 class AccountingTests(unittest.TestCase):

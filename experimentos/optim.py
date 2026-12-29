@@ -61,8 +61,10 @@ class Optim:
                 split = bool(self.group and name.endswith("qkv.weight"))
                 self.groups.setdefault((*p.shape, split), []).append(p)
             else:
-                lr = .008 if p.ndim != 2 else .007 if name == "tokens.weight" else .0014
-                rates = (.006, .08) if name.startswith("pairs.") else (lr, .1 if p.ndim == 2 else 0.)
+                # Packed expert banks are matrices too, unlike the broadcast head gains.
+                matrix = p.ndim == 2 or name.endswith((".expand", ".reduce"))
+                lr = .008 if not matrix else .007 if name == "tokens.weight" else .0014
+                rates = (.006, .08) if name.startswith("pairs.") else (lr, .1 if matrix else 0.)
                 adam.setdefault(rates, []).append(p)
         self.adam = torch.optim.AdamW([dict(params=g, peak=lr, weight_decay=wd) for (lr, wd), g in adam.items()],
                                       betas=(.9, .96**(batch/100)), fused=next(model.parameters()).is_cuda)
