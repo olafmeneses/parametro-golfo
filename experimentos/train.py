@@ -306,7 +306,8 @@ def train(args):
                              local_window=args.local_window, global_every=args.global_every,
                              value_residual=args.value_residual, qk_group=args.qk_group,
                              factorized_emb=args.factorized_emb, pointer=args.pointer,
-                             deltanet_every=args.deltanet_every, mhc=args.mhc)
+                             deltanet_every=args.deltanet_every, mhc=args.mhc,
+                             doc_mask=args.doc_mask, sig_alpha=args.sig_alpha)
     batch = (25 if args.ctx == 1000 else 24) if args.batch is None else args.batch
     cuda = args.device == "cuda"
     compile_blocks = cuda and not args.sin_compilar
@@ -321,10 +322,11 @@ def train(args):
     if args.fork_final_scale is not None and (not args.fork_from or not 0 <= args.fork_final_scale <= 1):
         raise ValueError("--fork-final-scale requires --fork-from and a multiplier in [0, 1]")
     torch.manual_seed(args.semilla)
+    optim_options = dict(muon_refine=args.muon_refine, head_lr_mult=args.head_lr_mult)
     # Preflight on meta so invalid configurations cannot allocate GPU memory or fetch data.
     with torch.device("meta"):
         skeleton = CauceNext(config)
-        plan = budget(skeleton, Optim(skeleton, batch, args.tile), args.steps)
+        plan = budget(skeleton, Optim(skeleton, batch, args.tile, **optim_options), args.steps)
     steps = plan["steps"]
     stop = args.hasta if args.hasta is not None else stop_step(steps, args.hasta_pct)
     if not 1 <= stop <= steps:
@@ -336,7 +338,7 @@ def train(args):
     out = args.salida
     recipe = dict(plan=plan, model=json.loads(config.to_json_string(use_diff=False)), micro=micro,
                   seed=args.semilla, tile=args.tile, scaled_ema=args.scaled_ema, lang_weight=args.lang_weight,
-                  lang_weight_mode=args.lang_weight_mode,
+                  lang_weight_mode=args.lang_weight_mode, **optim_options,
                   chunk_ce=args.chunk_ce, compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
                   torch=str(torch.__version__), data=DATA, revision=REV, shards=list(SHA),
                   tokenizer=TOKENIZER_SHA, proxy=list(PROXY), proxy_starts=list(PROXY_STARTS),
@@ -352,7 +354,7 @@ def train(args):
         if existing != recipe:
             raise ValueError("Output directory belongs to another recipe")
     model = CauceNext(config).to(args.device).train()
-    opt = Optim(model, batch, args.tile, args.scaled_ema, args.semilla)
+    opt = Optim(model, batch, args.tile, args.scaled_ema, args.semilla, **optim_options)
     if budget(model, opt, steps) != plan:
         raise ValueError("Instantiated model differs from preflight budget")
     if args.fork_from:
@@ -453,6 +455,8 @@ def parser():
     ap.add_argument("--lexical", choices=LEXICAL, default="single")
     ap.add_argument("--factorized-emb", type=int, default=0, help="Input lookup rank (0 keeps full width)")
     ap.add_argument("--pointer", choices=POINTERS, default="cauce")
+    ap.add_argument("--doc-mask", action="store_true", help="Restart attention and pointer history at EOS")
+    ap.add_argument("--sig-alpha", type=float, default=0., help="Weak SigSoftmax strength (0 disables)")
     ap.add_argument("--deltanet-every", type=int, default=0,
                     help="Use DeltaNet except every Kth layer uses sliding attention (default window 512)")
     ap.add_argument("--mhc", type=int, default=0, help="Residual streams per branch (0 disables mixing)")
@@ -467,6 +471,8 @@ def parser():
     ap.add_argument("--value-residual", action="store_true")
     ap.add_argument("--qk-group", type=int, default=0, help="Heads per Q/K group, 0 keeps fused Muon")
     ap.add_argument("--tile", type=int, default=0)
+    ap.add_argument("--muon-refine", action="store_true", help="Refine rectangular Muon groups in round five")
+    ap.add_argument("--head-lr-mult", type=float, default=1., help="Scale untied head LR and divide its decay")
     ap.add_argument("--scaled-ema", action="store_true")
     ap.add_argument("--lang-weight-mode", choices=LANG_RATIOS, default="token")
     ap.add_argument("--lang-weight", type=float, default=0.)

@@ -49,7 +49,7 @@ class CauceNextConfig(PretrainedConfig):
                  lexical="single", moe="none", experts=None, topk=None, expert_width=None,
                  value_residual=False, qk_group=0, suffix_gate=False,
                  local_window=0, global_every=4, factorized_emb=0, pointer="cauce",
-                 deltanet_every=0, mhc=0, **kw):
+                 deltanet_every=0, mhc=0, doc_mask=False, sig_alpha=0., **kw):
         width = kw.pop("hidden_size", width)
         layers = kw.pop("num_hidden_layers", layers)
         heads = kw.pop("num_attention_heads", heads)
@@ -64,6 +64,8 @@ class CauceNextConfig(PretrainedConfig):
             raise ValueError("Choose a known pointer. --suffix-gate requires the Cauce pointer")
         if min(factorized_emb, deltanet_every, mhc) < 0:
             raise ValueError("Neon dimensions and intervals must be nonnegative")
+        if not math.isfinite(sig_alpha) or sig_alpha < 0:
+            raise ValueError("--sig-alpha must be finite and nonnegative")
         if deltanet_every and not local_window:
             local_window = 512
         ffn = kw.pop("intermediate_size", ffn)
@@ -111,6 +113,7 @@ class CauceNextConfig(PretrainedConfig):
         self.head_dim = self.pointer_dim = 64
         self.factorized_emb, self.pointer = factorized_emb, pointer
         self.deltanet_every, self.mhc = deltanet_every, mhc
+        self.doc_mask, self.sig_alpha = doc_mask, sig_alpha
         self.max_position_embeddings = 16384 if deltanet_every else context
 
 
@@ -121,6 +124,27 @@ def norm(x):
 def rotate(x, cos, sin):
     a, b = norm(x).chunk(2, -1)
     return torch.cat((a*cos - b*sin, b*cos + a*sin), -1)
+
+
+def document_tiles(pos, relative, window, sliding):
+    """Share causal masks across layers. EOS starts a new document at position zero.
+
+    A document-aligned chunk can straddle two row-aligned tiles. Include up to
+    window-1 preceding keys, then mask to each query's actual left edge.
+    """
+    size = window or len(pos)
+    history = relative
+    if window:
+        history = relative.clamp_max(window-1) if sliding else relative % window
+    left = pos - history
+    tiles = []
+    for start in range(0, len(pos), size):
+        end = min(start + size, len(pos))
+        lo = max(0, start - size + 1)
+        keys = pos[lo:end]
+        allowed = (keys >= left[:, start:end, None]) & (keys <= pos[start:end, None])
+        tiles.append((start, end, lo, allowed[:, None]))
+    return tiles
 
 
 def _hash16(key, seed):
@@ -252,7 +276,10 @@ class Block(nn.Module):
 
     def route(self, z):
         x = z.flatten(0, 1)
-        scores = self.router(x).float()
+        # The preceding expert sum may promote the residual to FP32. The
+        # router projection still follows BF16 autocast at every layer.
+        logits = self.router(x)
+        scores = logits.float()
         if self.topk == 1:
             value, idx = scores.max(-1, keepdim=True)
             weights = 2 * value.sigmoid()
@@ -264,13 +291,12 @@ class Block(nn.Module):
         order = ids.argsort()
         load = (ids[:, None] == torch.arange(len(self.expand), device=x.device)).sum(0)
         inputs = x[order // self.topk]
-        if x.is_cuda and x.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+        if x.is_cuda and logits.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
             offsets = load.cumsum(0, dtype=torch.int32)
 
             def project(y, modules):
                 w = modules if self.packed else torch.stack([m.weight for m in modules])
-                w = w.to(x.dtype)
-                return F.grouped_mm(y.to(w.dtype), w.mT, offs=offsets)
+                return F.grouped_mm(y.bfloat16(), w.bfloat16().mT, offs=offsets)
 
             y = project(F.relu(project(inputs, self.expand)).square(), self.reduce)
         else:
@@ -286,14 +312,19 @@ class Block(nn.Module):
         out = out * weights.to(x.dtype).unsqueeze(-1)
         return out.sum(1).view_as(z), balance
 
-    def attention(self, z, cos, sin, first_v):
+    def attention(self, z, cos, sin, first_v, masks=None):
         b, t, d = z.shape
         q, k, v = self.qkv(z).view(b, t, 3, self.heads, -1).transpose(1, 3).unbind(2)
         if self.v_gate is not None:
             v = v + self.v_gate.to(v.dtype) * first_v
         q = rotate(q, cos, sin)*self.gain.to(q.dtype)
         k = rotate(k, cos, sin)
-        if self.sliding and t > self.window:
+        if masks is not None:
+            outputs = [F.scaled_dot_product_attention(
+                q[:, :, start:end], k[:, :, lo:end], v[:, :, lo:end], attn_mask=mask)
+                for start, end, lo, mask in masks]
+            a = outputs[0] if len(outputs) == 1 else torch.cat(outputs, 2)
+        elif self.sliding and t > self.window:
             # Overlap key ranges across tiles so a boundary never resets local history.
             outputs = []
             pos = torch.arange(t, device=z.device)
@@ -317,11 +348,11 @@ class Block(nn.Module):
         a = a * (2*gate.sigmoid()).unsqueeze(-1)
         return self.proj(a.reshape(b, t, d)), v
 
-    def forward(self, x, start, cos, sin, first_v, ids=None):
+    def forward(self, x, start, cos, sin, first_v, ids=None, masks=None):
         x = x + self.mix.to(x.dtype)*start
         z = norm(self.mixer_residual.read(x) if self.mixer_residual else x)
         if self.delta is None:
-            update, v = self.attention(z, cos, sin, first_v)
+            update, v = self.attention(z, cos, sin, first_v, masks)
         else:
             update, v = self.delta(z, ids), None
         x = self.mixer_residual(x, update) if self.mixer_residual else x + update
@@ -429,11 +460,19 @@ class CauceNext(PreTrainedModel):
             extra = extra.unsqueeze(-2)
         start = x
         cos, sin = phase.cos().to(x.dtype), phase.sin().to(x.dtype)
+        masks = {}
+        if self.config.doc_mask:
+            starts = torch.where(ids.eq(eos), pos, 0).cummax(1).values
+            relative = pos - starts
+            cos, sin = cos[relative][:, None], sin[relative][:, None]
+            for layer in self.layers:
+                if layer.delta is None and layer.window not in masks:
+                    masks[layer.window] = document_tiles(pos, relative, layer.window, layer.sliding)
         balance, first_v = 0., None
         for i, layer in enumerate(self.layers):
             if str(i) in self.reinject:
                 x = x + self.reinject[str(i)](norm(x)).tanh() * extra
-            x, penalty, v = layer(x, start, cos, sin, first_v, ids)
+            x, penalty, v = layer(x, start, cos, sin, first_v, ids, masks.get(layer.window))
             if self.config.value_residual and first_v is None:
                 first_v = v
             balance = balance + penalty
@@ -441,22 +480,39 @@ class CauceNext(PreTrainedModel):
             x = x.mean(-2)
         return norm(x), balance
 
+    def vocab_logits(self, x):
+        """Weak SigSoftmax on raw vocabulary scores, before either copy mixture."""
+        z = self.head(x)
+        alpha = self.config.sig_alpha
+        if not alpha:
+            return z
+        z = z.float()
+        if not torch.is_grad_enabled():
+            # Bound the extra FP32 temporary for long-context HF inference.
+            for tile in z.split(256, dim=1):
+                tile.add_(F.logsigmoid(tile), alpha=alpha)
+            return z
+        return torch.add(z, F.logsigmoid(z), alpha=alpha)
+
     def distributions(self, ids, aux=False):
         """Dense Cauce copy distribution. The dual pointer scores sparse neighbors directly."""
         x, balance = self.features(ids)
         q, before, current = self.pointer(x).chunk(3, -1)
-        key = current + F.pad(before[:, :-1], (0, 0, 1, 0))
+        shifted = F.pad(before[:, :-1], (0, 0, 1, 0))
+        if self.config.doc_mask:
+            shifted = shifted.masked_fill(ids.eq(self.config.eos_token_id).unsqueeze(-1), 0)
+        key = current + shifted
         score = (norm(q) @ norm(key).mT).float() * self.config.pointer_dim**-.5
         doc = ids.eq(self.config.eos_token_id).cumsum(-1)
         allowed = (doc[:, :, None] == doc[:, None, :]).tril()
         copy = (1.65*score).masked_fill(~allowed, -torch.inf).softmax(-1)
-        result = self.head(norm(x)), copy, self.gate(x).squeeze(-1).float() - 2
+        result = self.vocab_logits(norm(x)), copy, self.gate(x).squeeze(-1).float() - 2
         return (*result, balance) if aux else result
 
     def token_nll(self, ids, y, *, ce_fn=None):
         if self.config.pointer == "dual_knn":
             x, balance = self.features(ids)
-            return -self.pointer(self.head(x), x, ids, y, ce_fn=ce_fn), balance
+            return -self.pointer(self.vocab_logits(x), x, ids, y, ce_fn=ce_fn), balance
         logits, copy, gate, balance = self.distributions(ids, True)
         # Training can inject chunked CE without adding dependencies to HF exports.
         if ce_fn is None:
@@ -482,7 +538,7 @@ class CauceNext(PreTrainedModel):
             raise ValueError("Right padding required")
         if self.config.pointer == "dual_knn":
             x, _ = self.features(input_ids)
-            logp = self.pointer(self.head(x), x, input_ids)
+            logp = self.pointer(self.vocab_logits(x), x, input_ids)
         else:
             logits, copy, gate = self.distributions(input_ids)
             prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)

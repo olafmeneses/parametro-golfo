@@ -154,6 +154,167 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(block.route(x)[0], (selected*weights[..., None]).sum(2))
 
 
+class UpgradeTests(unittest.TestCase):
+    def test_document_isolation(self):
+        # A cold non-EOS start, consecutive EOS, and a document crossing
+        # several row-aligned tiles at a nonzero offset.
+        ids = torch.tensor([[8, 9, 7, 1, 1, 2, 3, 4, 2, 3, 5, 6, 3, 7, 8],
+                            [1, 3, 4, 2, 7, 8, 9, 1, 4, 3, 4, 3, 4, 5, 6]])
+        for options in ({}, dict(local_window=3, global_every=2, lexical="four_bank", suffix_gate=True),
+                        dict(local_window=3, deltanet_every=2, pointer="dual_knn")):
+            with self.subTest(**options):
+                net = tiny(doc_mask=True, vocab_size=32, value_residual=True, **options)
+                with torch.no_grad():
+                    net.lag.fill_(.25)
+                    logits = net(ids).logits
+                    for row, start in enumerate((4, 7)):
+                        suffix = ids[row:row+1, start:]
+                        torch.testing.assert_close(logits[row:row+1, start:], net(suffix).logits)
+                    changed = ids.clone()
+                    changed[0, :4] = 15
+                    changed[1, 10:] = 1
+                    other = net(changed).logits
+                    torch.testing.assert_close(logits[0, 4:], other[0, 4:])
+                    torch.testing.assert_close(logits[1, :10], other[1, :10])
+                    torch.testing.assert_close(logits[:, :9], net(ids[:, :9]).logits)
+                nll, _ = net.token_nll(ids, ids.roll(-1, 1))
+                nll[0, 4:].sum().backward()
+                # DeltaNet subtracts cumulative log decays inside each chunk.
+                # The canceled prefix can retain roundoff in its gradient.
+                prior = net.tokens.weight.grad[9]
+                torch.testing.assert_close(prior, torch.zeros_like(prior), rtol=0,
+                                           atol=1e-8 if net.config.deltanet_every else 0)
+                self.assertGreater(net.tokens.weight.grad[2].norm(), 0)
+
+    def test_sigsoftmax_and_hf(self):
+        ids = torch.tensor([[7, 5, 1, 3, 4, 3, 4, 5, 6]])
+        y = ids.roll(-1, 1)
+        for pointer in ("cauce", "dual_knn"):
+            with self.subTest(pointer=pointer), tempfile.TemporaryDirectory() as folder:
+                net = tiny(vocab_size=32, pointer=pointer, doc_mask=True, sig_alpha=.125)
+                x = torch.randn(1, 7, 64)
+                raw = net.head(x)
+                torch.testing.assert_close(net.vocab_logits(x), raw + .125*F.logsigmoid(raw))
+                nll, _ = net.token_nll(ids, y, ce_fn=partial(perf.chunk_ce, chunk=3))
+                plain, _ = net.token_nll(ids, y)
+                torch.testing.assert_close(nll, plain)
+                nll.mean().backward()
+                self.assertTrue(net.head.weight.grad.isfinite().all())
+                with torch.no_grad():
+                    logits = net.eval()(ids).logits
+                    torch.testing.assert_close(nll, -logits.gather(-1, y[..., None]).squeeze(-1))
+                    torch.testing.assert_close(logits.logsumexp(-1), torch.zeros_like(nll))
+                    net.save_hf(folder)
+                    loaded = AutoModelForCausalLM.from_pretrained(folder, trust_remote_code=True,
+                                                                   local_files_only=True)
+                    self.assertEqual(loaded.config.sig_alpha, .125)
+                    self.assertTrue(loaded.config.doc_mask)
+                    torch.testing.assert_close(loaded(ids).logits, logits)
+                    net.config.sig_alpha = 0.
+                    torch.testing.assert_close(net.vocab_logits(x), raw, rtol=0, atol=0)
+                    self.assertFalse(torch.allclose(net(ids).logits, logits))
+
+    def test_refined_muon_and_head_rates(self):
+        net = tiny(vocab_size=32)
+        base = Optim(net)
+        opt = Optim(net, muon_refine=True, head_lr_mult=1.225)
+        self.assertEqual(base.flops(), opt.flops())
+
+        def rates(optimizer):
+            return {id(p): (g["peak"], g["weight_decay"])
+                    for g in optimizer.adam.param_groups for p in g["params"]}
+
+        expected = rates(base)
+        expected[id(net.head.weight)] = (.0014*1.225, .1/1.225)
+        self.assertEqual(rates(opt), expected)
+        # Explicit quintic reference for a rectangular update.
+        g = torch.randn(1, 7, 12)
+        x = g / (g.norm() + 1e-7)
+        for a, b, c in [(3.4445, -4.775, 2.0315)]*4 + [(1.875, -1.25, .375)]:
+            gram = x @ x.mT
+            x = a*x + (b*gram + c*(gram @ gram)) @ x
+        torch.testing.assert_close(polar(g, refine=True), x)
+        torch.testing.assert_close(polar(g.mT, refine=True), x.mT)
+        square = g[:, :, :7]
+        torch.testing.assert_close(polar(square, refine=True), polar(square), rtol=0, atol=0)
+        for p in net.parameters():
+            p.grad = torch.randn_like(p)
+        weight = net.layers[0].up.weight
+        before = weight.detach().clone()
+        update = polar(weight.grad[None]*.2775, refine=True)[0]
+        lr = opt.step(0, 100)
+        torch.testing.assert_close(weight, before*(1 - .02*lr) - lr*2**.5*update)
+        with torch.device("meta"):
+            dense = Optim(CauceNext(CauceNextConfig(width=512)), muon_refine=True)
+            self.assertEqual(dense.corrections, {(1536, 512): .896, (1408, 512): .8897, (512, 1408): .9165})
+
+    def test_cli_defaults_and_validation(self):
+        parser = train.parser()
+        args = parser.parse_args([])
+        self.assertEqual((args.doc_mask, args.sig_alpha, args.muon_refine, args.head_lr_mult),
+                         (False, 0., False, 1.))
+        for flag, value in (("--sig-alpha", "-1"), ("--sig-alpha", "nan"),
+                            ("--head-lr-mult", "0"), ("--head-lr-mult", "inf")):
+            with self.assertRaisesRegex(ValueError, flag):
+                train.train(parser.parse_args(["--device", "cpu", "--dry-run", flag, value]))
+
+    @unittest.skipUnless(hasattr(F, "grouped_mm"), "grouped_mm unavailable")
+    def test_grouped_route_with_promoted_residual(self):
+        block = tiny(moe="shared_topk", experts=64, topk=2, expert_width=32).layers[1]
+        z = torch.ones(1, 9, 64, dtype=torch.float32)
+        with torch.autocast("cpu", torch.bfloat16):
+            reference = block.route(z)[0]
+            # Exercise the CUDA dispatch condition only. All operands and
+            # both real grouped products stay on CPU, including empty groups.
+            with (patch.object(torch.Tensor, "is_cuda", True),
+                  patch.object(F, "grouped_mm", wraps=F.grouped_mm) as mm):
+                result = block.route(z)[0]
+        self.assertEqual(mm.call_count, 2)
+        for call in mm.call_args_list:
+            for operand in call.args:
+                self.assertEqual((operand.device.type, operand.dtype), ("cpu", torch.bfloat16))
+        torch.testing.assert_close(result, reference)
+        result.square().sum().backward()
+        self.assertTrue(block.expand.grad.isfinite().all())
+
+    def test_large_banks(self):
+        for width, ffn, experts, hidden, rank, steps, total, active, expanded in (
+                (320, 896, 256, 384, 160, 80000, 524033064, 24648744, 252545575656960000),
+                (384, 1152, 160, 512, 192, 60000, 529021048, 31996024, 255814155757440000)):
+            with self.subTest(width=width):
+                cfg = CauceNextConfig(width=width, ffn=ffn, moe="shared_topk", experts=experts,
+                                      topk=2, expert_width=hidden, factorized_emb=rank, local_window=125)
+                with torch.device("meta"):
+                    model = CauceNext(cfg)
+                    plan = budget(model, Optim(model), steps)
+                    self.assertEqual((plan["parameters"], plan["active"]), (total, active))
+                    self.assertEqual(plan["tokens"], steps*25000)
+                    self.assertEqual(plan["flops_6ad"], 6*active*steps*25000)
+                    self.assertEqual(plan["expanded"], expanded)
+                    cfg.doc_mask, cfg.sig_alpha = True, .125
+                    upgraded = budget(model, Optim(model, muon_refine=True, head_lr_mult=1.225), steps)
+                    self.assertEqual(upgraded["flops_6ad"], plan["flops_6ad"])
+                    parts = upgraded["per_step"]
+                    self.assertEqual(parts["sigsoftmax"], 16*16384*25000)
+                    self.assertEqual(parts["attention"], 12*width*25*(3*1000**2 + 9*125*(125+7*249)))
+                    self.assertLessEqual(max(upgraded["flops_6ad"], upgraded["expanded"]), LIMIT)
+                # Full-size model, short CPU sequence spanning a local tile.
+                torch.manual_seed(101)
+                net = CauceNext(cfg)
+                ids = torch.randint(2, 16384, (1, 130))
+                ids[0, 20] = 1
+                with torch.autocast("cpu", torch.bfloat16):
+                    loss = net.objective(ids, ids.roll(-1, 1), ce_fn=partial(perf.chunk_ce, chunk=64))
+                self.assertTrue(loss.isfinite())
+                loss.backward()
+                for layer in net.layers:
+                    if layer.router is not None:
+                        for p in (layer.router.weight, layer.expand, layer.reduce):
+                            norm = p.grad.norm()
+                            self.assertTrue(norm.isfinite() and norm > 0)
+                del loss, net
+
+
 class MoonshotTests(unittest.TestCase):
     def test_hash_banks_and_reset(self):
         net = tiny(lexical="four_bank", layers=9)
@@ -580,6 +741,18 @@ class ScreenTests(unittest.TestCase):
         for key in ("model", "optim"):
             torch.testing.assert_close(branch[key], promoted[key], rtol=0, atol=0)
         self.assertEqual(self.screen("branch", 2.5, "--no-proxy")["step"], 5)
+
+    def test_upgrade_recipe_and_resume(self):
+        flags = ("--doc-mask", "--sig-alpha", ".125", "--muon-refine", "--head-lr-mult", "1.225",
+                 "--chunk-ce", "250", "--no-proxy")
+        recipe = self.screen("upgraded", .5, *flags)["recipe"]
+        self.assertTrue(recipe["model"]["doc_mask"])
+        self.assertEqual(recipe["model"]["sig_alpha"], .125)
+        self.assertTrue(recipe["muon_refine"])
+        self.assertEqual(recipe["head_lr_mult"], 1.225)
+        self.assertEqual(self.screen("upgraded", 1, *flags)["step"], 2)
+        with self.assertRaisesRegex(ValueError, "another recipe"):
+            self.screen("upgraded", 1.5, *flags, "--head-lr-mult", "1")
 
     def test_late_fork_keeps_official_exports_and_scales_only_tail(self):
         base = self.root/"base"

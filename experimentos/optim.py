@@ -1,20 +1,27 @@
 """Cauce Muon/AdamW (EduardGilM, cauce@849233b, Apache-2.0) with optional partitions."""
+import math
+
 import torch
 
 NS = 5
 
 
-def polar(x):
+def polar(x, refine=False):
     x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
     if x.is_cuda:
         x = x.bfloat16()
     transpose = x.size(-2) > x.size(-1)
     if transpose:
         x = x.mT
-    for _ in range(NS):
+    for it in range(NS):
         a = x @ x.mT
-        b = torch.baddbmm(a, a, a, beta=-4.775, alpha=2.0315)
-        x = torch.baddbmm(x, b, x, beta=3.4445)
+        if refine and it == NS-1 and x.size(-2) != x.size(-1):
+            # NorMuon V4 (#67) final quintic, only for rectangular groups.
+            b = torch.baddbmm(a, a, a, beta=-1.25, alpha=.375)
+            x = torch.baddbmm(x, b, x, beta=1.875)
+        else:
+            b = torch.baddbmm(a, a, a, beta=-4.775, alpha=2.0315)
+            x = torch.baddbmm(x, b, x, beta=3.4445)
     return (x.mT if transpose else x).float()
 
 
@@ -29,16 +36,16 @@ def tiles(m, n, tile):
         yield 1, rest, b
 
 
-def tiled_polar(x, tile):
+def tiled_polar(x, tile, refine=False):
     m, n = x.shape[-2:]
     if not tile or tile >= min(m, n):
-        return polar(x)
+        return polar(x, refine)
     short_first = x.mT if m > n else x
     chunks, start = [], 0
     for count, a, b in tiles(m, n, tile):
         stop = start + count*a
         part = short_first[:, start:stop]
-        chunks.append(polar(part.reshape(-1, a, b)).reshape_as(part))
+        chunks.append(polar(part.reshape(-1, a, b), refine).reshape_as(part))
         start = stop
     result = torch.cat(chunks, 1)
     return result.mT if m > n else result
@@ -50,11 +57,22 @@ def ema_alpha(step, batch, scaled=False):
 
 
 class Optim:
-    def __init__(self, model, batch=25, tile=0, scaled_ema=False, seed=101):
+    def __init__(self, model, batch=25, tile=0, scaled_ema=False, seed=101, *,
+                 muon_refine=False, head_lr_mult=1.):
         if tile < 0:
             raise ValueError("Muon tile must be nonnegative")
+        if not math.isfinite(head_lr_mult) or head_lr_mult <= 0:
+            raise ValueError("--head-lr-mult must be finite and positive")
         self.batch, self.tile, self.scaled_ema, self.seed = batch, tile, scaled_ema, seed
         self.group = model.config.qk_group
+        self.muon_refine = muon_refine
+        # The measured update norm corrections apply only to the unsplit,
+        # untiled dense d512 control. Other geometries keep their own gains.
+        c = model.config
+        self.corrections = {}
+        if muon_refine and (c.width, c.layers, c.ffn, c.moe, self.group, tile,
+                            c.deltanet_every, c.mhc) == (512, 12, 1408, "none", 0, 0, 0, 0):
+            self.corrections = {(1536, 512): .8960, (1408, 512): .8897, (512, 1408): .9165}
         self.peer_layers = [layer for layer in model.layers if layer.peer is not None]
         self.groups, adam = {}, {}
         for name, p in model.named_parameters():
@@ -66,6 +84,8 @@ class Optim:
                 matrix = p.ndim == 2 or name.endswith((".expand", ".reduce", ".peer.experts", ".peer.keys"))
                 lr = .008 if not matrix else .007 if name in ("tokens.weight", "tokens.lookup.weight") else .0014
                 rates = (.006, .08) if name.startswith("pairs.") else (lr, .1 if matrix else 0.)
+                if name == "head.weight":
+                    rates = (lr * head_lr_mult, .1 / head_lr_mult)
                 adam.setdefault(rates, []).append(p)
         self.adam = torch.optim.AdamW([dict(params=g, peak=lr, weight_decay=wd) for (lr, wd), g in adam.items()],
                                       betas=(.9, .96**(batch/100)), fused=next(model.parameters()).is_cuda)
@@ -93,9 +113,9 @@ class Optim:
         perm = torch.randperm(d//64, device=grad.device, generator=gen)
         qk, v = grad.split([2*d, d], 1)
         qk = qk.reshape(-1, d//64, 64, d).index_select(1, perm)
-        update = tiled_polar(qk.reshape(-1, 64*self.group, d), self.tile)
+        update = tiled_polar(qk.reshape(-1, 64*self.group, d), self.tile, self.muon_refine)
         qk = update.view_as(qk).index_select(1, perm.argsort()).reshape(-1, 2*d, d)
-        return torch.cat((qk, tiled_polar(v, self.tile)), dim=1)
+        return torch.cat((qk, tiled_polar(v, self.tile, self.muon_refine)), dim=1)
 
     @torch.no_grad()
     def step(self, i, steps, multiplier=1.):
@@ -108,9 +128,10 @@ class Optim:
             grad = torch.stack([p.grad for p in ps])
             buf.lerp_(grad, 1-beta)
             grad.lerp_(buf, beta)
-            update = self.split_polar(grad, i) if split else tiled_polar(grad, self.tile)
+            update = self.split_polar(grad, i) if split else tiled_polar(grad, self.tile, self.muon_refine)
             torch._foreach_mul_(ps, 1 - .02*lr)
             factor = 1. if split else max(1., (m/n)**.5)
+            factor *= self.corrections.get((m, n), 1.)
             torch._foreach_add_(ps, update.unbind(), alpha=-lr*factor)
         for layer in self.peer_layers:
             if layer.peer_load is not None:

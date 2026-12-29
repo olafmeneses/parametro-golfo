@@ -28,8 +28,10 @@ def mixer_flops(c, layer):
         products = padded*d*(5*chunk + 3*c.head_dim)
         padding = (padded-t)*d*(3*d + 2*c.heads)
         return 0, 6*(products + padding)
-    if layer.sliding and t > w:
-        # Both SDPA products cover every entry in each rectangular masked tile.
+    if c.doc_mask or (layer.sliding and t > w):
+        # Charge the entire masked rectangle, including overlapping keys for
+        # document-aligned chunks. A global mask executes the full square.
+        w = w or t
         pairs = sum(min(w, t-i)*(min(w, t-i) + min(i, w-1)) for i in range(0, t, w))
         return 12*d*pairs, 0
     return attention_flops(t, w, d), 0
@@ -85,6 +87,9 @@ def budget(model, opt, steps=None):
     if c.suffix_gate:
         # Provision for exact matching and pointer statistics, in addition to the linear gate.
         parts["suffix_reserve"] = 100_000*tokens
+    if c.sig_alpha:
+        # Scalar forward/backward allowance, including log-sigmoid.
+        parts["sigsoftmax"] = 16*c.vocab_size*tokens
     if (c.local_window or c.packed_experts or c.suffix_gate or c.lexical == "four_bank"
             or peers or c.mhc or c.pointer == "dual_knn" or c.factorized_emb):
         # Research planning margin for uncounted scalar kernels and optimizer arithmetic.
