@@ -18,7 +18,10 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
+import tempfile
 import time
+from fractions import Fraction
 from functools import lru_cache, partial
 from itertools import groupby
 from pathlib import Path
@@ -48,6 +51,8 @@ else:
 
 DATA = "rubenfb23/parametro-golfo-train"
 PROXY = (100000, 100512)
+# Shared across widths, including trajectories consuming up to two million rows.
+PROXY_STARTS = (PROXY[0], 250000, 320000, 500000, 1000000, 1500000, MAX_ROWS-512)
 LANG_RATIOS = {
     "token": (4/7, 2., 2., 2.),
     "byte": (0.76456, 1.59927, 1.47473, 1.57407),
@@ -157,21 +162,55 @@ def windows(rows, metadata, micro, context):
             start = end
 
 
-def loss_weights(langs, strength, context, mode="token"):
+def language_table(strength, mode, device):
+    if not strength:
+        return None
+    ratios = torch.tensor(LANG_RATIOS[mode], device=device)
+    return 1 + strength * (ratios - 1)
+
+
+def loss_weights(langs, strength, context, mode="token", *, table=None):
     if strength == 0:
         return None
-    ratios = torch.tensor(LANG_RATIOS[mode], device=langs.device)
-    weights = 1 + strength * (ratios[langs] - 1)
+    if table is None:
+        table = language_table(strength, mode, langs.device)
+    weights = table[langs.to(table.device, non_blocking=True)]
     return weights[:, None].expand(-1, ROW_TOKENS).reshape(-1, context)
 
 
+def stop_step(steps, pct):
+    """Floor the decimal percentage without rounding an exact boundary down."""
+    return steps * Fraction(str(pct)) // 100
+
+
+def proxy_window(consumed, pct=None):
+    # Use the largest possible prefix at this cut, so peers share the same rows.
+    bound = consumed if pct is None else max(consumed, stop_step(MAX_ROWS, pct))
+    for start in PROXY_STARTS:
+        if start >= min(bound, MAX_ROWS-512) and start >= consumed:
+            return start, start+512
+    return None
+
+
+@lru_cache(maxsize=2)
+def proxy_rows(window, hybrid):
+    start, end = window
+    args = start, end, end-start
+    stream = batches(*args, with_source=True) if hybrid else training_batches(*args)
+    (offset, rows, metadata), = stream
+    if offset != start or len(rows) != end-start or len(metadata) != len(rows):
+        raise ValueError("Invalid proxy interval")
+    return rows, metadata
+
+
 @torch.no_grad()
-def proxy_eval(model, ema, consumed, micro):
+def proxy_eval(model, ema, consumed, micro, *, ema_only=False, pct=None):
     """No updates, no router penalty, no reuse of the window once training enters it."""
-    if consumed > PROXY[0]:
-        raise ValueError("Proxy window has already been reached")
+    window = proxy_window(consumed, pct)
+    if window is None:
+        raise ValueError("No unseen proxy window remains")
     hybrid = model.config.context == 2000 and bool(model.config.local_window)
-    _, rows, metadata = next(batches(*PROXY, PROXY[1]-PROXY[0], with_source=hybrid))
+    rows, metadata = proxy_rows(window, hybrid)
     langs = metadata[:, 0] if hybrid else metadata
     counts = langs.bincount(minlength=4) * ROW_TOKENS
     if not counts.all():
@@ -180,13 +219,19 @@ def proxy_eval(model, ema, consumed, micro):
         averaged = CauceNext(model.config)
     averaged.load_state_dict(ema, assign=True)
     device, context = model.device, model.config.context
-    result = dict(rows=list(PROXY), trained_rows=consumed, tokens=dict(zip(LANGS, counts.tolist())))
+    result = dict(rows=list(window), trained_rows=consumed, tokens=dict(zip(LANGS, counts.tolist())),
+                  stage=pct, micro=micro)
+    spans = list(windows(rows, metadata, micro, context))
+    staged = rows.to(device, dtype=torch.long, non_blocking=True)
     was_training = model.training
     try:
-        for name, net in (("raw", model.eval()), ("ema", averaged.eval())):
+        nets = [("ema", averaged.eval())]
+        if not ema_only:
+            nets.insert(0, ("raw", model.eval()))
+        for name, net in nets:
             losses = []
-            for span, length in windows(rows, metadata, micro, context):
-                x, y = pack(rows[span].to(device, dtype=torch.long), length)
+            for span, length in spans:
+                x, y = pack(staged[span], length)
                 with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                     nll, _ = net.token_nll(x, y)
                 losses.append(nll.view(-1, ROW_TOKENS).sum(1, dtype=torch.float64))
@@ -195,7 +240,8 @@ def proxy_eval(model, ema, consumed, micro):
             result[name] = dict(bits_per_token=dict(zip(LANGS, by_lang)),
                                 weighted_bits_per_token=.4*by_lang[0] + .2*sum(by_lang[1:]))
     finally:
-        model.train(was_training)
+        if not ema_only:
+            model.train(was_training)
     return result
 
 
@@ -226,6 +272,33 @@ def restore(out, recipe, model, opt):
     return step, elapsed
 
 
+def fork_run(parent, out, recipe, model, opt, stop, final_scale):
+    """Publish an independent, resumable prefix only after validating the copy."""
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError("Fork requires a fresh output directory")
+    saved = torch.load(parent/"resume.pt", map_location="cpu", mmap=True, weights_only=True)
+    if saved["recipe"] != recipe:
+        raise ValueError("Incompatible parent recipe or source changes")
+    step = saved["step"]
+    if step >= stop:
+        raise ValueError("Stop must follow the saved step")
+    recipe["fork"] = dict(parent=str(parent.resolve()), step=step, final_scale=final_scale)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as folder:
+        tmp = Path(folder)
+        shutil.copyfile(parent/"log.jsonl", tmp/"log.jsonl")
+        # Preserve raw, Adam, Muon and EMA tensors, changing only the provenance.
+        torch.save(dict(saved, recipe=recipe), tmp/"resume.pt")
+        start, elapsed = restore(tmp, recipe, model, opt)
+        for pct, cut in recipe["plan"]["cuts"].items():
+            if cut["step"] <= start:
+                name = f"ck_{int(pct):03d}"
+                shutil.copytree(parent/name, tmp/name)
+        write_json(tmp/"receta.json", recipe)
+        tmp.rename(out)
+    return start, elapsed
+
+
 def train(args):
     config = CauceNextConfig(width=args.width, layers=args.layers, heads=args.heads, ffn=args.ffn,
                              context=args.ctx, lexical=args.lexical, moe=args.moe, experts=args.experts,
@@ -245,13 +318,15 @@ def train(args):
         raise ValueError("Invalid language interpolation or stop percentage")
     if args.chunk_ce < 0:
         raise ValueError("--chunk-ce must be nonnegative")
+    if args.fork_final_scale is not None and (not args.fork_from or not 0 <= args.fork_final_scale <= 1):
+        raise ValueError("--fork-final-scale requires --fork-from and a multiplier in [0, 1]")
     torch.manual_seed(args.semilla)
     # Preflight on meta so invalid configurations cannot allocate GPU memory or fetch data.
     with torch.device("meta"):
         skeleton = CauceNext(config)
         plan = budget(skeleton, Optim(skeleton, batch, args.tile), args.steps)
     steps = plan["steps"]
-    stop = args.hasta if args.hasta is not None else math.floor(steps*args.hasta_pct/100)
+    stop = args.hasta if args.hasta is not None else stop_step(steps, args.hasta_pct)
     if not 1 <= stop <= steps:
         raise ValueError("Stop outside planned trajectory")
     print(json.dumps(plan), flush=True)
@@ -259,24 +334,33 @@ def train(args):
         return
     official_tokenizer()
     out = args.salida
-    out.mkdir(exist_ok=True, parents=True)
     recipe = dict(plan=plan, model=json.loads(config.to_json_string(use_diff=False)), micro=micro,
                   seed=args.semilla, tile=args.tile, scaled_ema=args.scaled_ema, lang_weight=args.lang_weight,
                   lang_weight_mode=args.lang_weight_mode,
                   chunk_ce=args.chunk_ce, compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
                   torch=str(torch.__version__), data=DATA, revision=REV, shards=list(SHA),
-                  tokenizer=TOKENIZER_SHA, proxy=list(PROXY), precision="bf16" if cuda else "fp32",
+                  tokenizer=TOKENIZER_SHA, proxy=list(PROXY), proxy_starts=list(PROXY_STARTS),
+                  precision="bf16" if cuda else "fp32",
                   code={f: digest(Path(__file__).with_name(f)) for f in
                         ("train.py", "modeling.py", "optim.py", "budget.py", "perf.py", "neon_blocks.py")})
     if (out/"resumen.json").exists():
         raise FileExistsError("Run already completed")
-    if (out/"receta.json").exists() and json.loads((out/"receta.json").read_text()) != recipe:
-        raise ValueError("Output directory belongs to another recipe")
+    if (out/"receta.json").exists():
+        existing = json.loads((out/"receta.json").read_text())
+        if "fork" in existing:
+            recipe["fork"] = existing["fork"]
+        if existing != recipe:
+            raise ValueError("Output directory belongs to another recipe")
     model = CauceNext(config).to(args.device).train()
     opt = Optim(model, batch, args.tile, args.scaled_ema, args.semilla)
     if budget(model, opt, steps) != plan:
         raise ValueError("Instantiated model differs from preflight budget")
-    start, elapsed = restore(out, recipe, model, opt)
+    if args.fork_from:
+        start, elapsed = fork_run(args.fork_from, out, recipe, model, opt, stop,
+                                  1. if args.fork_final_scale is None else args.fork_final_scale)
+    else:
+        out.mkdir(exist_ok=True, parents=True)
+        start, elapsed = restore(out, recipe, model, opt)
     if start >= stop:
         raise ValueError("Stop must follow the saved step")
     ce_fn = partial(perf.chunk_ce, chunk=args.chunk_ce) if args.chunk_ce else None
@@ -285,6 +369,10 @@ def train(args):
             layer.compile(dynamic=False)
     write_json(out/"receta.json", recipe)
     cuts = {v["step"]: int(p) for p, v in plan["cuts"].items()}
+    table = language_table(args.lang_weight, args.lang_weight_mode, args.device)
+    inputs = torch.empty((batch, ROW_TOKENS+1), device=args.device, dtype=torch.long)
+    loss = torch.empty((), device=args.device)
+    fork = recipe.get("fork")
     t0 = time.monotonic() - elapsed
     with (out/"log.jsonl").open("a", buffering=1) as log:
         # The mmap prefix lacks source metadata for validating 2k seams.
@@ -296,22 +384,30 @@ def train(args):
                 raise ValueError("Unexpected training row offset")
             step = i+1
             model.zero_grad(set_to_none=True)
-            loss = torch.zeros((), device=args.device)
+            checkpoint = step in cuts or step == stop
+            report = step <= 3 or step % 25 == 0 or checkpoint
+            if report:
+                loss.zero_()
             spans = windows(rows, metadata, micro, args.ctx)
             langs = metadata[:, 0] if hybrid else metadata
-            rows = rows.to(args.device, dtype=torch.long, non_blocking=True)
-            weights = loss_weights(langs.to(args.device), args.lang_weight, ROW_TOKENS, args.lang_weight_mode)
+            # Reuse on the same stream after the preceding backward. The CPU rows
+            # stay available for the lazy hybrid seam checks in windows().
+            inputs.copy_(rows, non_blocking=True)
+            weights = loss_weights(langs, args.lang_weight, ROW_TOKENS, table=table)
             for span, length in spans:
-                x, y = pack(rows[span], length)
+                x, y = pack(inputs[span], length)
                 w = None if weights is None else weights[span].reshape_as(x)
                 with torch.autocast(args.device, torch.bfloat16, enabled=cuda):
                     part = model.objective(x, y, w, ce_fn=ce_fn) * ((span.stop-span.start)/batch)
                 part.backward()
-                loss += part.detach()
+                if report:
+                    loss += part.detach()
             grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
-            lr = opt.step(i, steps)
-            checkpoint = step in cuts or step == stop
-            if step <= 3 or step % 25 == 0 or checkpoint:
+            multiplier = 1.
+            if fork:
+                multiplier -= (1-fork["final_scale"]) * (step-fork["step"]) / (steps-fork["step"])
+            lr = opt.step(i, steps, multiplier)
+            if report:
                 if cuda:
                     torch.cuda.synchronize()
                 elapsed = time.monotonic() - t0
@@ -323,14 +419,20 @@ def train(args):
                 print(line, flush=True)
             if checkpoint:
                 name = f"ck_{cuts[step]:03d}" if step in cuts else f"prueba_{step}"
-                tmp = out/(name + ".tmp")
-                model.save_hf(tmp, opt.ema)
-                tmp.rename(out/name)
+                pct = cuts.get(step, args.hasta_pct if args.hasta is None else 100*step/steps)
+                if args.skip_hf_export and step not in cuts and pct < 10:
+                    (out/name).mkdir()
+                else:
+                    tmp = out/(name + ".tmp")
+                    model.save_hf(tmp, opt.ema)
+                    tmp.rename(out/name)
+                (out/"proxy_eval.json").unlink(missing_ok=True)
                 torch.save(dict(recipe=recipe, model=model.state_dict(), optim=opt.state_dict(),
                                 step=step, next_row=step*batch, elapsed=elapsed), out/"resume.tmp")
                 (out/"resume.tmp").replace(out/"resume.pt")
-                if not args.no_proxy and step*batch <= PROXY[0]:
-                    result = proxy_eval(model, opt.ema, step*batch, min(micro, 8))
+                if not args.no_proxy and proxy_window(step*batch, pct):
+                    result = proxy_eval(model, opt.ema, step*batch, min(micro, 8),
+                                        ema_only=args.proxy_ema_only, pct=pct)
                     write_json(out/name/"proxy_eval.json", result)
                     write_json(out/"proxy_eval.json", result)
                     print(json.dumps(result), flush=True)
@@ -342,7 +444,7 @@ def train(args):
 
 
 def parser():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--width", type=int, default=768)
     ap.add_argument("--layers", type=int, default=12)
     ap.add_argument("--heads", type=int)
@@ -380,6 +482,11 @@ def parser():
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--sin-compilar", action="store_true")
     ap.add_argument("--no-proxy", action="store_true")
+    ap.add_argument("--proxy-ema-only", action="store_true", help="Skip raw weights during proxy scoring")
+    ap.add_argument("--skip-hf-export", action="store_true", help="Omit HF files only for diagnostics below 10%")
+    ap.add_argument("--fork-from", type=Path, help="Copy a compatible prefix into a fresh output directory")
+    ap.add_argument("--fork-final-scale", type=float,
+                    help="Linearly scale both WSD rates from 1 at the fork to this multiplier at plan end")
     ap.add_argument("--dry-run", action="store_true", help="Print budget without allocating weights or loading data")
     ap.add_argument("--salida", type=Path, default=ROOT/"resultados/experimentos/cauce-next")
     return ap

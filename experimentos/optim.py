@@ -98,8 +98,8 @@ class Optim:
         return torch.cat((qk, tiled_polar(v, self.tile)), dim=1)
 
     @torch.no_grad()
-    def step(self, i, steps):
-        scale = min((i+1)/30, 1., .03 + .97*(1-i/max(1, steps-1))/.45)
+    def step(self, i, steps, multiplier=1.):
+        scale = multiplier * min((i+1)/30, 1., .03 + .97*(1-i/max(1, steps-1))/.45)
         for group in self.adam.param_groups:
             group["lr"] = group["peak"] * scale
         self.adam.step()

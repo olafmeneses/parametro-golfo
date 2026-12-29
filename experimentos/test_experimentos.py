@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -474,19 +474,131 @@ class StreamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "row offset"):
                 train.restore(out, recipe, other, second)
 
-    def test_proxy_is_read_only_and_retires(self):
+    def test_language_transfer_and_weight_parity(self):
+        langs = torch.tensor([3, 0, 0, 1, 2, 1])
+        spy = Mock(wraps=langs)
+        self.assertIsNone(train.language_table(0, "token", "cpu"))
+        self.assertIsNone(train.loss_weights(spy, 0, 1000))
+        spy.to.assert_not_called()
+        for mode, ratios in train.LANG_RATIOS.items():
+            table = train.language_table(.35, mode, "cpu")
+            with patch.object(train, "language_table", side_effect=AssertionError):
+                actual = train.loss_weights(spy, .35, 1000, table=table)
+            spy.to.assert_called_with(table.device, non_blocking=True)
+            expected = 1 + .35*(torch.tensor(ratios)[langs]-1)
+            torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
+
+    def test_proxy_is_read_only_and_rolls(self):
         net = tiny(vocab_size=32)
         rows = torch.randint(2, 32, (4, 1001))
         ema = {k: v.clone() for k, v in net.state_dict().items()}
-        with patch.object(train, "batches", return_value=iter([(100000, rows, torch.arange(4))])):
+        with patch.object(train, "proxy_rows", return_value=(rows, torch.arange(4))):
             result = train.proxy_eval(net, ema, 100000, 2)
+            with patch.object(net, "token_nll", side_effect=AssertionError):
+                fast = train.proxy_eval(net, ema, 144000, 2, ema_only=True, pct=15)
+            self.assertNotIn("raw", fast)
+            self.assertEqual(fast["ema"], result["ema"])
+            self.assertEqual(fast["rows"], [320000, 320512])
         self.assertEqual(result["raw"], result["ema"])
         score = result["raw"]["bits_per_token"]
         self.assertAlmostEqual(result["raw"]["weighted_bits_per_token"], .2*(sum(score.values()) + score["es"]))
         self.assertTrue(net.training)
         torch.testing.assert_close(net.state_dict(), ema)
         with self.assertRaises(ValueError):
-            train.proxy_eval(net, ema, 100001, 2)
+            train.proxy_eval(net, ema, train.MAX_ROWS, 2)
+
+    def test_proxy_cache_and_common_windows(self):
+        self.addCleanup(train.proxy_rows.cache_clear)
+        train.proxy_rows.cache_clear()
+        rows = torch.zeros(512, 1001)
+        with patch.object(train, "training_batches", return_value=[(100000, rows, torch.arange(512)%4)]) as stream:
+            for _ in range(2):
+                self.assertIs(train.proxy_rows(train.PROXY, False)[0], rows)
+            stream.assert_called_once_with(100000, 100512, 512)
+        for pct in (1, 1.5, 5, 10, 15, 25, 50, 75, 90, 99.99, 100):
+            windows = set()
+            for total in (500000, 960000, 2000000):
+                consumed = train.stop_step(total, pct)
+                window = train.proxy_window(consumed, pct)
+                if consumed + 512 > train.MAX_ROWS:
+                    self.assertIsNone(window)
+                    continue
+                start, end = window
+                self.assertTrue(consumed <= start < end <= train.MAX_ROWS)
+                self.assertEqual(end-start, 512)
+                windows.add(window)
+            self.assertEqual(len(windows), 1)
+
+
+class ScreenTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.rows = torch.arange(1001).remainder(30).add(2).view(1, -1)
+
+        def stream(start, end, batch):
+            for offset in range(start, end):
+                yield offset, self.rows, torch.tensor([offset % 4])
+
+        self.enterContext(patch.object(train, "training_batches", side_effect=stream))
+        self.enterContext(patch.object(train, "CauceNextConfig", partial(CauceNextConfig, vocab_size=32)))
+        self.enterContext(patch.object(train, "proxy_rows", return_value=(self.rows.repeat(4, 1), torch.arange(4))))
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def screen(self, name, pct, *flags, steps=200):
+        out = self.root/name
+        args = train.parser().parse_args([
+            "--device", "cpu", "--width", "64", "--layers", "1", "--batch", "1", "--steps", str(steps),
+            "--salida", str(out), "--hasta-pct", str(pct), "--skip-hf-export", *flags])
+        train.train(args)
+        return torch.load(out/"resume.pt", map_location="cpu", weights_only=True)
+
+    def test_fractional_screen_fork_and_promotion(self):
+        self.assertEqual(train.stop_step(38400, 1.5), 576)
+        self.assertEqual(train.stop_step(10000, .29), 29)
+        saved = self.screen("base", 1.5, "--proxy-ema-only")
+        self.assertEqual(saved["step"], 3)
+        base = self.root/"base"
+        cut = base/"prueba_3"
+        self.assertEqual([p.name for p in cut.iterdir()], ["proxy_eval.json"])
+        proxy = json.loads((cut/"proxy_eval.json").read_text())
+        self.assertEqual(proxy["stage"], 1.5)
+        self.assertNotIn("raw", proxy)
+        prefix = (base/"log.jsonl").read_bytes()
+        branch = self.screen("branch", 2, "--fork-from", str(base))
+        self.assertEqual(prefix, (base/"log.jsonl").read_bytes())
+        self.assertTrue((self.root/"branch/log.jsonl").read_bytes().startswith(prefix))
+        self.assertIn("raw", json.loads((self.root/"branch/proxy_eval.json").read_text()))
+        with self.assertRaises(FileExistsError):
+            self.screen("branch", 2.5, "--fork-from", str(base))
+        with self.assertRaisesRegex(ValueError, "parent recipe"):
+            self.screen("bad", 2, "--fork-from", str(base), "--semilla", "3")
+        self.assertFalse((self.root/"bad").exists())
+        promoted = self.screen("base", 2, "--no-proxy")
+        self.assertFalse((base/"proxy_eval.json").exists())
+        for key in ("model", "optim"):
+            torch.testing.assert_close(branch[key], promoted[key], rtol=0, atol=0)
+        self.assertEqual(self.screen("branch", 2.5, "--no-proxy")["step"], 5)
+
+    def test_late_fork_keeps_official_exports_and_scales_only_tail(self):
+        base = self.root/"base"
+        self.screen("base", 80, "--no-proxy", steps=10)
+        self.screen("cool", 90, "--fork-from", str(base), "--fork-final-scale", "0.5",
+                    "--no-proxy", steps=10)
+        cool = self.screen("cool", 100, "--no-proxy", steps=10)
+        self.screen("base", 90, "--no-proxy", steps=10)
+        full = self.screen("base", 100, "--no-proxy", steps=10)
+        self.assertEqual(cool["recipe"]["fork"]["step"], 8)
+        for pct in (10, 25, 50, 75, 100):
+            self.assertTrue((self.root/"cool"/f"ck_{pct:03d}"/"config.json").exists())
+        for a, b in zip(cool["optim"]["adam"]["param_groups"], full["optim"]["adam"]["param_groups"]):
+            self.assertAlmostEqual(a["lr"], .5*b["lr"])
+        def rates(folder):
+            return [json.loads(v)["lr"] for v in (self.root/folder/"log.jsonl").read_text().splitlines()]
+        self.assertEqual(rates("cool")[:-2], rates("base")[:-2])
+        self.assertAlmostEqual(rates("cool")[-2], .75*rates("base")[-2])
+        self.assertAlmostEqual(rates("cool")[-1], .5*rates("base")[-1])
 
 
 if __name__ == "__main__":
