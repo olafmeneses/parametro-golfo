@@ -39,15 +39,19 @@ perf.configure_inductor_cache()
 
 if __package__:
     from .budget import MAX_ROWS, ROW_TOKENS, budget
-    from .modeling import LEXICAL, MOE, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
+    from .modeling import LEXICAL, MOE, POINTERS, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
     from .optim import Optim
 else:
     from budget import MAX_ROWS, ROW_TOKENS, budget
-    from modeling import LEXICAL, MOE, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
+    from modeling import LEXICAL, MOE, POINTERS, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
     from optim import Optim
 
 DATA = "rubenfb23/parametro-golfo-train"
 PROXY = (100000, 100512)
+LANG_RATIOS = {
+    "token": (4/7, 2., 2., 2.),
+    "byte": (0.76456, 1.59927, 1.47473, 1.57407),
+}
 
 
 def digest(path):
@@ -153,10 +157,10 @@ def windows(rows, metadata, micro, context):
             start = end
 
 
-def loss_weights(langs, strength, context):
+def loss_weights(langs, strength, context, mode="token"):
     if strength == 0:
         return None
-    ratios = torch.tensor([4/7, 2., 2., 2.], device=langs.device)
+    ratios = torch.tensor(LANG_RATIOS[mode], device=langs.device)
     weights = 1 + strength * (ratios[langs] - 1)
     return weights[:, None].expand(-1, ROW_TOKENS).reshape(-1, context)
 
@@ -227,7 +231,9 @@ def train(args):
                              context=args.ctx, lexical=args.lexical, moe=args.moe, experts=args.experts,
                              topk=args.topk, expert_width=args.expert_width, suffix_gate=args.suffix_gate,
                              local_window=args.local_window, global_every=args.global_every,
-                             value_residual=args.value_residual, qk_group=args.qk_group)
+                             value_residual=args.value_residual, qk_group=args.qk_group,
+                             factorized_emb=args.factorized_emb, pointer=args.pointer,
+                             deltanet_every=args.deltanet_every, mhc=args.mhc)
     batch = (25 if args.ctx == 1000 else 24) if args.batch is None else args.batch
     cuda = args.device == "cuda"
     compile_blocks = cuda and not args.sin_compilar
@@ -256,11 +262,12 @@ def train(args):
     out.mkdir(exist_ok=True, parents=True)
     recipe = dict(plan=plan, model=json.loads(config.to_json_string(use_diff=False)), micro=micro,
                   seed=args.semilla, tile=args.tile, scaled_ema=args.scaled_ema, lang_weight=args.lang_weight,
+                  lang_weight_mode=args.lang_weight_mode,
                   chunk_ce=args.chunk_ce, compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
                   torch=str(torch.__version__), data=DATA, revision=REV, shards=list(SHA),
                   tokenizer=TOKENIZER_SHA, proxy=list(PROXY), precision="bf16" if cuda else "fp32",
                   code={f: digest(Path(__file__).with_name(f)) for f in
-                        ("train.py", "modeling.py", "optim.py", "budget.py", "perf.py")})
+                        ("train.py", "modeling.py", "optim.py", "budget.py", "perf.py", "neon_blocks.py")})
     if (out/"resumen.json").exists():
         raise FileExistsError("Run already completed")
     if (out/"receta.json").exists() and json.loads((out/"receta.json").read_text()) != recipe:
@@ -281,7 +288,7 @@ def train(args):
     t0 = time.monotonic() - elapsed
     with (out/"log.jsonl").open("a", buffering=1) as log:
         # The mmap prefix lacks source metadata for validating 2k seams.
-        hybrid = args.ctx == 2000 and bool(args.local_window)
+        hybrid = config.context == 2000 and bool(config.local_window)
         interval = start*batch, stop*batch, batch
         stream = batches(*interval, with_source=True) if hybrid else training_batches(*interval)
         for i, (offset, rows, metadata) in zip(range(start, stop), stream, strict=True):
@@ -293,7 +300,7 @@ def train(args):
             spans = windows(rows, metadata, micro, args.ctx)
             langs = metadata[:, 0] if hybrid else metadata
             rows = rows.to(args.device, dtype=torch.long, non_blocking=True)
-            weights = loss_weights(langs.to(args.device), args.lang_weight, ROW_TOKENS)
+            weights = loss_weights(langs.to(args.device), args.lang_weight, ROW_TOKENS, args.lang_weight_mode)
             for span, length in spans:
                 x, y = pack(rows[span], length)
                 w = None if weights is None else weights[span].reshape_as(x)
@@ -342,11 +349,16 @@ def parser():
     ap.add_argument("--ffn", type=int)
     ap.add_argument("--ctx", type=int, choices=(1000, 2000), default=1000)
     ap.add_argument("--lexical", choices=LEXICAL, default="single")
+    ap.add_argument("--factorized-emb", type=int, default=0, help="Input lookup rank (0 keeps full width)")
+    ap.add_argument("--pointer", choices=POINTERS, default="cauce")
+    ap.add_argument("--deltanet-every", type=int, default=0,
+                    help="Use DeltaNet except every Kth layer uses sliding attention (default window 512)")
+    ap.add_argument("--mhc", type=int, default=0, help="Residual streams per branch (0 disables mixing)")
     ap.add_argument("--suffix-gate", action="store_true", help="Mix in exact within-document suffix matches")
-    ap.add_argument("--local-window", type=int, default=0, help="Independent causal chunk length (0 = full)")
+    ap.add_argument("--local-window", type=int, default=0, help="Causal chunk length, or sliding window with DeltaNet")
     ap.add_argument("--global-every", type=int, default=4, help="Every Nth block keeps full causal attention")
     ap.add_argument("--moe", choices=MOE, default="none",
-                    help="shared_topk with >=64 experts uses packed AdamW banks in blocks 2,3,5,6,...")
+                    help="shared_topk packs >=64 experts. block_peer adds four-head routing to even blocks")
     ap.add_argument("--experts", type=int)
     ap.add_argument("--topk", type=int)
     ap.add_argument("--expert-width", type=int)
@@ -354,6 +366,7 @@ def parser():
     ap.add_argument("--qk-group", type=int, default=0, help="Heads per Q/K group, 0 keeps fused Muon")
     ap.add_argument("--tile", type=int, default=0)
     ap.add_argument("--scaled-ema", action="store_true")
+    ap.add_argument("--lang-weight-mode", choices=LANG_RATIOS, default="token")
     ap.add_argument("--lang-weight", type=float, default=0.)
     ap.add_argument("--batch", type=int, help="Original rows/update (25, or 24 at context 2000)")
     ap.add_argument("--micro", type=int, help="Original rows/microbatch, even at context 2000")

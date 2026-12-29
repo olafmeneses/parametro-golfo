@@ -1,8 +1,9 @@
 """Cauce Next, adapted from EduardGilM/parametro-golfo, cauce@849233b (Apache-2.0).
 
-Keep this module standalone: Transformers copies it into every HF checkpoint.
+Transformers copies this module and its relative Neon dependency into HF checkpoints.
 """
 import hashlib
+import math
 from pathlib import Path
 
 import torch
@@ -11,9 +12,19 @@ from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerFast
 from transformers.modeling_outputs import CausalLMOutput
 
+try:
+    from .neon_blocks import (BlockPEER, DualModeSuffixKNNPointer, FactorizedEmbedding,
+                              GatedDeltaNetLayer, MHCResidual)
+except ImportError:
+    if __package__:
+        raise
+    from neon_blocks import (BlockPEER, DualModeSuffixKNNPointer, FactorizedEmbedding,
+                             GatedDeltaNetLayer, MHCResidual)
+
 TOKENIZER_SHA = "05427ec66211f24c48911cfc0737fce4d4aca58e418d362741202d9639adbb55"
 LEXICAL = ("single", "two_bank_bigram", "two_bank_bi_tri", "four_bank")
-MOE = ("none", "shared_top1", "shared_topk")
+MOE = ("none", "shared_top1", "shared_topk", "block_peer")
+POINTERS = ("cauce", "dual_knn")
 
 
 def official_tokenizer():
@@ -27,7 +38,7 @@ def official_tokenizer():
 class CauceNextConfig(PretrainedConfig):
     model_type = "cauce_next"
     attribute_map = dict(width="hidden_size", layers="num_hidden_layers", heads="num_attention_heads",
-                         ffn="intermediate_size", context="max_position_embeddings")
+                         ffn="intermediate_size")
 
     @property
     def packed_experts(self):
@@ -37,12 +48,24 @@ class CauceNextConfig(PretrainedConfig):
     def __init__(self, width=768, layers=12, heads=None, ffn=None, context=1000,
                  lexical="single", moe="none", experts=None, topk=None, expert_width=None,
                  value_residual=False, qk_group=0, suffix_gate=False,
-                 local_window=0, global_every=4, **kw):
+                 local_window=0, global_every=4, factorized_emb=0, pointer="cauce",
+                 deltanet_every=0, mhc=0, **kw):
         width = kw.pop("hidden_size", width)
         layers = kw.pop("num_hidden_layers", layers)
         heads = kw.pop("num_attention_heads", heads)
         heads = width // 64 if heads is None else heads
-        context = kw.pop("max_position_embeddings", context)
+        # Older checkpoints stored the training context and pointer width only.
+        limit = kw.pop("max_position_embeddings", context)
+        if not deltanet_every:
+            context = limit
+        if pointer == 64:
+            pointer = "cauce"
+        if pointer not in POINTERS or (pointer == "dual_knn" and suffix_gate):
+            raise ValueError("Choose a known pointer. --suffix-gate requires the Cauce pointer")
+        if min(factorized_emb, deltanet_every, mhc) < 0:
+            raise ValueError("Neon dimensions and intervals must be nonnegative")
+        if deltanet_every and not local_window:
+            local_window = 512
         ffn = kw.pop("intermediate_size", ffn)
         if ffn is None:
             ffn = {768: 1920 if moe == "shared_top1" else 2176,
@@ -55,7 +78,14 @@ class CauceNextConfig(PretrainedConfig):
             raise ValueError("Invalid local window or global layer interval")
         if qk_group < 0 or (qk_group and heads % qk_group):
             raise ValueError("Q/K group size must divide the number of heads")
-        if moe != "none":
+        if moe == "block_peer":
+            experts = 4096 if experts is None else experts
+            topk = 4 if topk is None else topk
+            expert_width = 8 if expert_width is None else expert_width
+            if (layers < 2 or experts < 1 or math.isqrt(experts)**2 != experts
+                    or not 1 <= topk <= experts or expert_width < 1):
+                raise ValueError("BlockPEER needs >=2 layers, square expert count and valid top-k/width")
+        elif moe != "none":
             if experts is None:
                 experts = 4 if moe == "shared_top1" else 8
             if topk is None:
@@ -78,7 +108,10 @@ class CauceNextConfig(PretrainedConfig):
         self.value_residual, self.qk_group = value_residual, qk_group
         self.suffix_gate = suffix_gate
         self.local_window, self.global_every = local_window, global_every
-        self.head_dim = self.pointer = 64
+        self.head_dim = self.pointer_dim = 64
+        self.factorized_emb, self.pointer = factorized_emb, pointer
+        self.deltanet_every, self.mhc = deltanet_every, mhc
+        self.max_position_embeddings = 16384 if deltanet_every else context
 
 
 def norm(x):
@@ -178,14 +211,27 @@ class Block(nn.Module):
         super().__init__()
         d, h = c.width, c.ffn
         self.heads = c.heads
-        self.window = c.local_window if (index + 1) % c.global_every else 0
-        self.gate = nn.Parameter(torch.zeros(c.heads**2))
-        self.qkv, self.proj = nn.Linear(d, 3*d, False), nn.Linear(d, d, False)
-        self.v_gate = nn.Parameter(torch.zeros(c.heads, 1, 1)) if c.value_residual and index else None
+        self.delta = None
+        self.sliding = bool(c.deltanet_every)
+        if c.deltanet_every and (index + 1) % c.deltanet_every:
+            self.delta = GatedDeltaNetLayer(d, c.heads)
+            self.window = 0
+        else:
+            self.window = c.local_window if self.sliding or (index + 1) % c.global_every else 0
+            self.gate = nn.Parameter(torch.zeros(c.heads**2))
+            self.qkv, self.proj = nn.Linear(d, 3*d, False), nn.Linear(d, d, False)
+            first_attention = max(1, c.deltanet_every) - 1
+            reuse = c.value_residual and index > first_attention
+            self.v_gate = nn.Parameter(torch.zeros(c.heads, 1, 1)) if reuse else None
+        self.peer = None
         self.router = None
         self.packed = c.packed_experts
         dense_period = 3 if self.packed else 2
-        if c.moe != "none" and index % dense_period:
+        if c.moe == "block_peer" and index % dense_period:
+            # Alternate dense and shared+PEER FFNs, as in the small-bank recipes.
+            self.peer = BlockPEER(d, math.isqrt(c.experts), c.expert_width, topk=c.topk)
+            self.peer_load = None
+        elif c.moe != "none" and index % dense_period:
             self.topk = c.topk
             h -= c.topk * c.expert_width
             self.router = nn.Linear(d, c.experts, False)
@@ -199,7 +245,10 @@ class Block(nn.Module):
                 self.reduce = nn.ModuleList(nn.Linear(c.expert_width, d, False) for _ in range(c.experts))
         self.up, self.down = nn.Linear(d, h, False), nn.Linear(h, d, False)
         self.mix = nn.Parameter(torch.zeros(d))
-        self.gain = nn.Parameter(torch.full((self.heads, 1, 1), 1.5))
+        if self.delta is None:
+            self.gain = nn.Parameter(torch.full((self.heads, 1, 1), 1.5))
+        self.mixer_residual = MHCResidual(d, c.mhc) if c.mhc else None
+        self.ffn_residual = MHCResidual(d, c.mhc) if c.mhc else None
 
     def route(self, z):
         x = z.flatten(0, 1)
@@ -237,16 +286,26 @@ class Block(nn.Module):
         out = out * weights.to(x.dtype).unsqueeze(-1)
         return out.sum(1).view_as(z), balance
 
-    def forward(self, x, start, cos, sin, first_v):
-        b, t, d = x.shape
-        x = x + self.mix.to(x.dtype)*start
-        z = norm(x)
+    def attention(self, z, cos, sin, first_v):
+        b, t, d = z.shape
         q, k, v = self.qkv(z).view(b, t, 3, self.heads, -1).transpose(1, 3).unbind(2)
         if self.v_gate is not None:
             v = v + self.v_gate.to(v.dtype) * first_v
         q = rotate(q, cos, sin)*self.gain.to(q.dtype)
         k = rotate(k, cos, sin)
-        if self.window and t > self.window:
+        if self.sliding and t > self.window:
+            # Overlap key ranges across tiles so a boundary never resets local history.
+            outputs = []
+            pos = torch.arange(t, device=z.device)
+            for start in range(0, t, self.window):
+                end = min(start + self.window, t)
+                lo = max(0, start - self.window + 1)
+                age = pos[start:end, None] - pos[None, lo:end]
+                mask = (age >= 0) & (age < self.window)
+                outputs.append(F.scaled_dot_product_attention(
+                    q[:, :, start:end], k[:, :, lo:end], v[:, :, lo:end], attn_mask=mask))
+            a = torch.cat(outputs, 2)
+        elif self.window and t > self.window:
             # Independent causal chunks, including the unpadded final remainder.
             chunks = zip(*(tensor.split(self.window, dim=2) for tensor in (q, k, v)))
             a = torch.cat([F.scaled_dot_product_attention(*chunk, is_causal=True) for chunk in chunks], 2)
@@ -256,13 +315,37 @@ class Block(nn.Module):
         a = (a - (a*u).sum(-1, keepdim=True)*u).transpose(1, 2)
         gate = F.linear(z[..., :self.heads], self.gate.view(self.heads, self.heads))
         a = a * (2*gate.sigmoid()).unsqueeze(-1)
-        x = x + self.proj(a.reshape(b, t, d))
-        z = norm(x)
-        x = x + self.down(F.relu(self.up(z)).square())
-        if self.router is None:
-            return x, 0., v
-        extra, balance = self.route(z)
-        return x + extra, balance, v
+        return self.proj(a.reshape(b, t, d)), v
+
+    def forward(self, x, start, cos, sin, first_v, ids=None):
+        x = x + self.mix.to(x.dtype)*start
+        z = norm(self.mixer_residual.read(x) if self.mixer_residual else x)
+        if self.delta is None:
+            update, v = self.attention(z, cos, sin, first_v)
+        else:
+            update, v = self.delta(z, ids), None
+        x = self.mixer_residual(x, update) if self.mixer_residual else x + update
+        z = norm(self.ffn_residual.read(x) if self.ffn_residual else x)
+        update = self.down(F.relu(self.up(z)).square())
+        balance = 0.
+        if self.router is not None:
+            extra, balance = self.route(z)
+        elif self.peer is not None:
+            extra, indices = self.peer(z, return_indices=True)
+            if self.training and torch.is_grad_enabled():
+                if self.peer_load is None:
+                    self.peer_load = torch.zeros_like(self.peer.bias, dtype=torch.float32)
+                flat = indices.flatten()
+                self.peer_load.scatter_add_(0, flat, torch.ones_like(flat, dtype=torch.float32))
+        else:
+            extra = None
+        if self.ffn_residual:
+            x = self.ffn_residual(x, update if extra is None else update + extra)
+        else:
+            x = x + update
+            if extra is not None:
+                x = x + extra
+        return x, balance, v
 
 
 class CauceNext(PreTrainedModel):
@@ -272,12 +355,16 @@ class CauceNext(PreTrainedModel):
     def __init__(self, config):
         super().__init__(config)
         c, d = config, config.width
-        self.tokens = nn.Embedding(c.vocab_size, d)
+        self.tokens = (FactorizedEmbedding(c.vocab_size, c.factorized_emb, d) if c.factorized_emb
+                       else nn.Embedding(c.vocab_size, d))
         self.lag = nn.Parameter(torch.zeros(d))
         self.layers = nn.ModuleList(Block(c, i) for i in range(c.layers))
         self.head = nn.Linear(d, c.vocab_size, False)
-        self.pointer = nn.Linear(d, 3*c.pointer, False)
-        self.gate = nn.Linear(d, 1, False)
+        if c.pointer == "dual_knn":
+            self.pointer = DualModeSuffixKNNPointer(d, c.pointer_dim, topk=64)
+        else:
+            self.pointer = nn.Linear(d, 3*c.pointer_dim, False)
+            self.gate = nn.Linear(d, 1, False)
         if c.lexical == "single":
             self.pairs = nn.Embedding(65536, 64)
         elif c.lexical == "four_bank":
@@ -300,9 +387,10 @@ class CauceNext(PreTrainedModel):
             nn.init.zeros_(self.suffix.linear.bias)
         for layer in self.layers:
             reductions = () if layer.packed else getattr(layer, "reduce", ())
-            for proj in (layer.proj, layer.down, *reductions):
+            mixer = layer.delta if layer.delta is not None else layer
+            for proj in (mixer.proj, layer.down, *reductions):
                 nn.init.normal_(proj.weight, std=.02/(2*c.layers)**.5)
-        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.pointer.gate.weight if c.pointer == "dual_knn" else self.gate.weight)
         nn.init.zeros_(self.lexgate.weight)
         nn.init.normal_(self.head.weight, std=.007)
 
@@ -316,8 +404,8 @@ class CauceNext(PreTrainedModel):
     def get_output_embeddings(self):
         return self.head
 
-    def distributions(self, ids, aux=False):
-        if ids.size(1) > self.config.context:
+    def features(self, ids):
+        if ids.size(1) > self.config.max_position_embeddings:
             raise ValueError("Input exceeds configured context")
         pos = torch.arange(ids.size(1), device=ids.device)
         half = self.config.head_dim // 2
@@ -336,27 +424,39 @@ class CauceNext(PreTrainedModel):
             features = torch.cat([bank(i) for bank, i in zip(self.pairs, idx)], dim=-1)
         extra = norm(self.lexproj(norm(features.to(x.dtype))))
         x = x + extra*(self.lexgate(x)-1.5).sigmoid()
+        if self.config.mhc:
+            x = x.unsqueeze(-2).expand(-1, -1, self.config.mhc, -1)
+            extra = extra.unsqueeze(-2)
         start = x
         cos, sin = phase.cos().to(x.dtype), phase.sin().to(x.dtype)
         balance, first_v = 0., None
         for i, layer in enumerate(self.layers):
             if str(i) in self.reinject:
                 x = x + self.reinject[str(i)](norm(x)).tanh() * extra
-            x, penalty, v = layer(x, start, cos, sin, first_v)
+            x, penalty, v = layer(x, start, cos, sin, first_v, ids)
             if self.config.value_residual and first_v is None:
                 first_v = v
             balance = balance + penalty
-        x = norm(x)
+        if self.config.mhc:
+            x = x.mean(-2)
+        return norm(x), balance
+
+    def distributions(self, ids, aux=False):
+        """Dense Cauce copy distribution. The dual pointer scores sparse neighbors directly."""
+        x, balance = self.features(ids)
         q, before, current = self.pointer(x).chunk(3, -1)
         key = current + F.pad(before[:, :-1], (0, 0, 1, 0))
-        score = (norm(q) @ norm(key).mT).float() * self.config.pointer**-.5
-        doc = ids.eq(eos).cumsum(-1)
+        score = (norm(q) @ norm(key).mT).float() * self.config.pointer_dim**-.5
+        doc = ids.eq(self.config.eos_token_id).cumsum(-1)
         allowed = (doc[:, :, None] == doc[:, None, :]).tril()
         copy = (1.65*score).masked_fill(~allowed, -torch.inf).softmax(-1)
         result = self.head(norm(x)), copy, self.gate(x).squeeze(-1).float() - 2
         return (*result, balance) if aux else result
 
     def token_nll(self, ids, y, *, ce_fn=None):
+        if self.config.pointer == "dual_knn":
+            x, balance = self.features(ids)
+            return -self.pointer(self.head(x), x, ids, y, ce_fn=ce_fn), balance
         logits, copy, gate, balance = self.distributions(ids, True)
         # Training can inject chunked CE without adding dependencies to HF exports.
         if ce_fn is None:
@@ -380,14 +480,18 @@ class CauceNext(PreTrainedModel):
     def forward(self, input_ids, attention_mask=None, labels=None, **kwargs):
         if attention_mask is not None and not attention_mask[:, 0].all():
             raise ValueError("Right padding required")
-        logits, copy, gate = self.distributions(input_ids)
-        prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)
-        prob.scatter_add_(-1, input_ids[:, None, :].expand_as(copy), copy * gate.sigmoid().unsqueeze(-1))
-        if self.suffix is not None:
-            score, proposed = self.suffix(input_ids, copy, gate)
-            prob = prob * (-score).sigmoid().unsqueeze(-1)
-            prob.scatter_add_(-1, proposed, (.5 * score.sigmoid()).unsqueeze(-1).expand_as(proposed))
-        logp = prob.clamp_min(1e-38).log()
+        if self.config.pointer == "dual_knn":
+            x, _ = self.features(input_ids)
+            logp = self.pointer(self.head(x), x, input_ids)
+        else:
+            logits, copy, gate = self.distributions(input_ids)
+            prob = logits.float().softmax(-1) * (-gate).sigmoid().unsqueeze(-1)
+            prob.scatter_add_(-1, input_ids[:, None, :].expand_as(copy), copy * gate.sigmoid().unsqueeze(-1))
+            if self.suffix is not None:
+                score, proposed = self.suffix(input_ids, copy, gate)
+                prob = prob * (-score).sigmoid().unsqueeze(-1)
+                prob.scatter_add_(-1, proposed, (.5 * score.sigmoid()).unsqueeze(-1).expand_as(proposed))
+            logp = prob.clamp_min(1e-38).log()
         loss = None if labels is None else F.nll_loss(logp[:, :-1].flatten(0, 1), labels[:, 1:].flatten())
         return CausalLMOutput(loss=loss, logits=logp)
 

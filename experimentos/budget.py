@@ -17,6 +17,24 @@ def attention_flops(context, window, width):
     return 6 * width * (chunks * size * (size + 1) + tail * (tail + 1))
 
 
+def mixer_flops(c, layer):
+    """Attention and DeltaNet work beyond the unpadded learned projections."""
+    t, d, w = c.context, c.width, layer.window
+    if layer.delta is not None:
+        chunk = layer.delta.chunk_size
+        padded = t + (-t % chunk)
+        # K Kᵀ, Q Kᵀ, local @ delta, two RHS triangular solves (charged as
+        # dense), plus three state products. Padded inputs also run QKV/gates.
+        products = padded*d*(5*chunk + 3*c.head_dim)
+        padding = (padded-t)*d*(3*d + 2*c.heads)
+        return 0, 6*(products + padding)
+    if layer.sliding and t > w:
+        # Both SDPA products cover every entry in each rectangular masked tile.
+        pairs = sum(min(w, t-i)*(min(w, t-i) + min(i, w-1)) for i in range(0, t, w))
+        return 12*d*pairs, 0
+    return attention_flops(t, w, d), 0
+
+
 def budget(model, opt, steps=None):
     c = model.config
     batch = opt.batch  # Always in original 1,000-target rows.
@@ -28,25 +46,47 @@ def budget(model, opt, steps=None):
     sparse = [layer for layer in model.layers if layer.router is not None]
     router = sum(layer.router.weight.numel() for layer in sparse)
     inactive = sum(2*(c.experts-layer.topk)*c.expert_width*c.width for layer in sparse)
+    peers = [layer.peer for layer in model.layers if layer.peer is not None]
+    # Count every head's selections, even if a key repeats across heads.
+    peer_active = sum(2*c.width*c.expert_width*p.heads*p.topk for p in peers)
+    inactive += sum(p.experts.numel() for p in peers) - peer_active
+    router += sum(p.query.weight.numel() + p.keys.numel() for p in peers)
     active = total - inactive
     sequences = tokens // c.context
-    attention = sum(attention_flops(c.context, layer.window, c.width) for layer in model.layers)
+    attention, delta = zip(*(mixer_flops(c, layer) for layer in model.layers))
     indices = {"single": 16, "four_bank": 64}.get(c.lexical, 32)
     parts = dict(model=6*(active-lookup-router)*tokens, router=6*router*tokens,
-                 attention=attention*sequences,
-                 pointer=6*c.context*c.pointer*tokens, muon=opt.flops(),
+                 attention=sum(attention)*sequences,
+                 pointer=6*c.context*c.pointer_dim*tokens, muon=opt.flops(),
                  ema=3*total, indices=indices*tokens)
+    if c.pointer == "dual_knn":
+        # Upper bound both query-block score matrices by full context.
+        parts["pointer"] *= 2
+    if c.deltanet_every:
+        parts["deltanet"] = sum(delta)*sequences
+    if c.mhc:
+        # Two branches per layer. Matrix mixing, read/write and the additional
+        # pre projections (the first pre and all post weights are in model).
+        parts["mhc"] = 6*2*c.layers*c.width*(c.mhc**2 + 3*c.mhc - 1)*tokens
+    if peers:
+        # Full forward+backward is already in model. Checkpointing replays both
+        # selected expert projections once, but never repeats the router.
+        parts["peer_recompute"] = 2*peer_active*tokens
+        parts["combine"] = 6*c.width*sum(p.heads*p.topk for p in peers)*tokens
     # Charge additional vector multiply-adds beyond Cauce's original top-1/gates.
     if c.moe == "shared_topk":
         parts["combine"] = 6*len(sparse)*(c.topk-1)*c.width*tokens
     if c.value_residual:
-        parts["value_residual"] = 6*(c.layers-1)*c.width*tokens
+        reused = sum(getattr(layer, "v_gate", None) is not None for layer in model.layers)
+        parts["value_residual"] = 6*reused*c.width*tokens
     if model.reinject:
-        parts["reinject"] = 6*len(model.reinject)*c.width*tokens
+        streams = c.mhc or 1
+        parts["reinject"] = 6*len(model.reinject)*(2*streams-1)*c.width*tokens
     if c.suffix_gate:
         # Provision for exact matching and pointer statistics, in addition to the linear gate.
         parts["suffix_reserve"] = 100_000*tokens
-    if c.local_window or c.packed_experts or c.suffix_gate or c.lexical == "four_bank":
+    if (c.local_window or c.packed_experts or c.suffix_gate or c.lexical == "four_bank"
+            or peers or c.mhc or c.pointer == "dual_knn" or c.factorized_emb):
         # Research planning margin for uncounted scalar kernels and optimizer arithmetic.
         parts["overhead_reserve"] = 8_000_000*tokens + 25*total
     expanded, guard = sum(parts.values()), 6*active*tokens

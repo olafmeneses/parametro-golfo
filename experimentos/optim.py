@@ -55,15 +55,16 @@ class Optim:
             raise ValueError("Muon tile must be nonnegative")
         self.batch, self.tile, self.scaled_ema, self.seed = batch, tile, scaled_ema, seed
         self.group = model.config.qk_group
+        self.peer_layers = [layer for layer in model.layers if layer.peer is not None]
         self.groups, adam = {}, {}
         for name, p in model.named_parameters():
             if p.ndim == 2 and name.startswith("layers.") and not name.endswith("router.weight"):
-                split = bool(self.group and name.endswith("qkv.weight"))
+                split = bool(self.group and name.endswith("qkv.weight") and ".delta." not in name)
                 self.groups.setdefault((*p.shape, split), []).append(p)
             else:
                 # Packed expert banks are matrices too, unlike the broadcast head gains.
-                matrix = p.ndim == 2 or name.endswith((".expand", ".reduce"))
-                lr = .008 if not matrix else .007 if name == "tokens.weight" else .0014
+                matrix = p.ndim == 2 or name.endswith((".expand", ".reduce", ".peer.experts", ".peer.keys"))
+                lr = .008 if not matrix else .007 if name in ("tokens.weight", "tokens.lookup.weight") else .0014
                 rates = (.006, .08) if name.startswith("pairs.") else (lr, .1 if matrix else 0.)
                 adam.setdefault(rates, []).append(p)
         self.adam = torch.optim.AdamW([dict(params=g, peak=lr, weight_decay=wd) for (lr, wd), g in adam.items()],
@@ -111,6 +112,10 @@ class Optim:
             torch._foreach_mul_(ps, 1 - .02*lr)
             factor = 1. if split else max(1., (m/n)**.5)
             torch._foreach_add_(ps, update.unbind(), alpha=-lr*factor)
+        for layer in self.peer_layers:
+            if layer.peer_load is not None:
+                layer.peer.update_load(layer.peer_load)
+                layer.peer_load = None
         alpha = ema_alpha(i+1, self.batch, self.scaled_ema)
         torch._foreach_lerp_(list(self.ema.values()), list(self.params.values()), alpha)
         return lr

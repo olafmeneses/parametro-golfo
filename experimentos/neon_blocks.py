@@ -75,9 +75,11 @@ class DualModeSuffixKNNPointer(nn.Module):
         return tokens, weights
 
     @staticmethod
-    def _mix(logits, gates, neighbors, targets):
+    def _mix(logits, gates, neighbors, targets, ce_fn=None):
         if targets is None:
             base = logits.float().log_softmax(-1)
+        elif ce_fn is not None:
+            base = -ce_fn(logits, targets).view(*targets.shape, 1)
         else:
             base = -F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(),
                                     reduction="none").view(*targets.shape, 1)
@@ -93,7 +95,7 @@ class DualModeSuffixKNNPointer(nn.Module):
             result = torch.logaddexp(result, gates[..., head:head+1] + log_mass)
         return result if targets is None else result.squeeze(-1)
 
-    def log_probs(self, vocab_logits, h, ids, targets=None, *, block_size=256):
+    def log_probs(self, vocab_logits, h, ids, targets=None, *, block_size=256, ce_fn=None):
         """Return [B,T,V] log probabilities or [B,T] for aligned next-token targets.
 
         Query blocks attend to the entire eligible history. Score storage during
@@ -131,7 +133,7 @@ class DualModeSuffixKNNPointer(nn.Module):
             knn = knn.masked_fill(~past.any(-1), -torch.inf)
             gates = torch.stack((lm, knn, copy), -1).log_softmax(-1)
             y = None if targets is None else targets[:, span].long()
-            output[:, span] = self._mix(vocab_logits[:, span], gates, (next_token, entity), y)
+            output[:, span] = self._mix(vocab_logits[:, span], gates, (next_token, entity), y, ce_fn)
         return output
 
     forward = log_probs
@@ -249,6 +251,11 @@ class BlockPEER(nn.Module):
         flat = indices.flatten()
         load = torch.zeros_like(self.bias, dtype=torch.float32)
         load.scatter_add_(0, flat, torch.ones_like(flat, dtype=load.dtype))
+        self.update_load(load, rate)
+
+    @torch.no_grad()
+    def update_load(self, load, rate=1e-3):
+        """Apply aggregated microbatch counts once per optimizer update."""
         self.bias.add_((load.mean() - load).sign(), alpha=rate)
 
     def _apply_experts(self, x, indices, weights):
