@@ -1,20 +1,24 @@
 """Offline regression tests. Run with python -m unittest experimentos.test_experimentos -v."""
 import hashlib
 import json
+import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 if __package__:
-    from . import train
+    from . import perf, train
     from .budget import LIMIT, budget
     from .modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses
     from .optim import Optim, ema_alpha, polar, tiled_polar
 else:
+    import perf
     import train
     from budget import LIMIT, budget
     from modeling import TOKENIZER_SHA, CauceNext, CauceNextConfig, addresses
@@ -34,6 +38,54 @@ def tearDownModule():
 def tiny(**overrides):
     torch.manual_seed(101)
     return CauceNext(CauceNextConfig(**(dict(width=64, layers=2, ffn=128) | overrides)))
+
+
+class PerfTests(unittest.TestCase):
+    def test_chunk_ce_and_gradients(self):
+        torch.manual_seed(101)
+        logits = torch.randn(2, 7, 32, dtype=torch.bfloat16, requires_grad=True)
+        y = torch.randint(0, 32, (2, 8))[:, 1:]
+        expected = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten(), reduction="none")
+        actual = perf.chunk_ce(logits, y, chunk=5)
+        weights = torch.randn_like(expected)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(torch.autograd.grad(actual, logits, weights),
+                                   torch.autograd.grad(expected, logits, weights), rtol=0, atol=0)
+        with self.assertRaises(ValueError):
+            perf.chunk_ce(logits, y[:, :-1])
+
+    def test_chunked_token_nll_and_weighted_objective(self):
+        net = tiny(vocab_size=32, moe="shared_topk")
+        ids = torch.tensor([[1, 3, 5, 3, 1, 7, 7], [5, 4, 1, 1, 4, 5, 3]])
+        x, y = ids[:, :-1], ids[:, 1:]
+        weights = torch.tensor([[4/7], [2.]])
+        params = (net.head.weight, net.pointer.weight, net.gate.weight, net.layers[1].router.weight)
+        ce_fn = partial(perf.chunk_ce, chunk=5)
+        nll, balance = net.token_nll(x, y)
+        chunked, _ = net.token_nll(x, y, ce_fn=ce_fn)
+        torch.testing.assert_close(chunked, nll, rtol=0, atol=0)
+        expected = (nll * weights).mean() + .001*balance
+        actual = net.objective(x, y, weights, ce_fn=ce_fn)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(torch.autograd.grad(actual, params), torch.autograd.grad(expected, params),
+                                   rtol=0, atol=0)
+
+    def test_inductor_cache_respects_override(self):
+        key = "TORCHINDUCTOR_CACHE_DIR"
+        with patch.dict(os.environ):
+            os.environ.pop(key, None)
+            perf.configure_inductor_cache()
+            self.assertEqual(Path(os.environ[key]), perf.ROOT/"resultados/cache/perf_inductor")
+            os.environ[key] = "/custom/cache"
+            perf.configure_inductor_cache()
+            self.assertEqual(os.environ[key], "/custom/cache")
+
+    def test_chunk_ce_option(self):
+        parser = train.parser()
+        self.assertEqual(parser.parse_args([]).chunk_ce, 0)
+        self.assertEqual(parser.parse_args(["--chunk-ce", "2500"]).chunk_ce, 2500)
+        with self.assertRaisesRegex(ValueError, "--chunk-ce"):
+            train.train(parser.parse_args(["--device", "cpu", "--chunk-ce", "-1", "--dry-run"]))
 
 
 class ModelTests(unittest.TestCase):
@@ -69,6 +121,7 @@ class ModelTests(unittest.TestCase):
                     self.assertEqual(copy.triu(1).count_nonzero(), 0)
                     self.assertEqual(copy[0, 4:, :4].count_nonzero(), 0)
                     net.save_hf(folder)
+                    self.assertFalse((Path(folder)/"perf.py").exists())
                     self.assertEqual(hashlib.sha256((Path(folder)/"tokenizer.json").read_bytes()).hexdigest(),
                                      TOKENIZER_SHA)
                     self.assertEqual(AutoTokenizer.from_pretrained(folder).eos_token_id, 1)
@@ -137,6 +190,55 @@ class AccountingTests(unittest.TestCase):
 
 
 class StreamTests(unittest.TestCase):
+    def test_cache_fallback_and_invalid_manifest(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(perf, "CACHE", Path(folder)/"cache"),
+            patch.object(train, "batches") as parquet,
+        ):
+            with self.assertRaises(FileNotFoundError):
+                next(perf.mapped_batches(0, 2, 2))
+            self.assertIs(train.training_batches(0, 2, 2), parquet.return_value)
+            parquet.assert_called_once_with(0, 2, 2)
+            perf.CACHE.mkdir()
+            end = 2*perf.ROWS + 2
+            self.assertIs(train.training_batches(end-4, end, 2), parquet.return_value)
+            parquet.assert_called_with(end-4, end, 2)
+            parquet.reset_mock()
+            with self.assertRaises(FileNotFoundError):
+                next(train.training_batches(0, 2, 2))
+            for manifest in ("{", "{}", json.dumps(dict(perf.SPEC, revision="wrong"))):
+                (perf.CACHE/"manifest.json").write_text(manifest)
+                with self.assertRaises(ValueError):
+                    next(train.training_batches(0, 2, 2))
+            (perf.CACHE/"manifest.json").write_text(json.dumps(perf.SPEC))
+            with self.assertRaises(FileNotFoundError):
+                next(train.training_batches(0, 2, 2))
+            parquet.assert_not_called()
+
+    def test_mapped_batches_and_binary_sizes(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(perf, "CACHE", Path(folder)),
+            patch.dict(perf.SPEC, rows=6),
+        ):
+            (perf.CACHE/"manifest.json").write_text(json.dumps(perf.SPEC))
+            rows = torch.arange(6*1001, dtype=torch.int32).view(6, 1001)
+            langs = torch.arange(6) % 4
+            tokens, lang = perf.CACHE/"tokens.bin", perf.CACHE/"lang.bin"
+            rows.numpy().astype("<u2").tofile(tokens)
+            langs.numpy().astype("u1").tofile(lang)
+            batches = list(train.training_batches(2, 6, 2))
+            self.assertEqual([offset for offset, _, _ in batches], [2, 4])
+            torch.testing.assert_close(torch.cat([x for _, x, _ in batches]), rows[2:])
+            torch.testing.assert_close(torch.cat([codes for _, _, codes in batches]), langs[2:])
+            for path, delta in ((tokens, -1), (lang, 1)):
+                original = path.read_bytes()
+                path.write_bytes(original[:-1] if delta < 0 else original + b"x")
+                with self.assertRaisesRegex(ValueError, "Truncated or oversized"):
+                    next(train.training_batches(0, 2, 2))
+                path.write_bytes(original)
+
     def test_packing_and_weighting(self):
         rows = torch.arange(4004).view(4, 1001)
         x, y = train.pack(rows, 2000)

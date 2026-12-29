@@ -8,12 +8,22 @@ import hashlib
 import json
 import math
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
 from huggingface_hub import hf_hub_download
+
+if __package__:
+    from . import perf
+    from .perf import LANGS, REV, ROOT, ROWS as SHARD_ROWS, SHA
+else:
+    import perf
+    from perf import LANGS, REV, ROOT, ROWS as SHARD_ROWS, SHA
+
+# Transformers can initialize Inductor's temporary default during the modeling import.
+perf.configure_inductor_cache()
 
 if __package__:
     from .budget import MAX_ROWS, ROW_TOKENS, budget
@@ -24,17 +34,7 @@ else:
     from modeling import LEXICAL, MOE, TOKENIZER_SHA, CauceNext, CauceNextConfig, official_tokenizer
     from optim import Optim
 
-ROOT = Path(__file__).resolve().parents[1]
 DATA = "rubenfb23/parametro-golfo-train"
-REV = "afaac338583a34e7437504a26f2bfb12f7424285"
-SHARD_ROWS = 500_000
-SHA = (
-    "1d67b287089091adb14c48a472801acd46a59b09dc51af12b0ce28c0feacd766",
-    "5245348d055dec3adbf7cadacd0bdfcdd2fb10540199445fef756f55de42087a",
-    "b98679d00b9703affa381d80e31a738f94112782619ec86282370cdb29259db7",
-    "05645d7d2afe9f467242ebf4f2cdf2cbb3f4788e9776c73b170ffc4c84ef1de9",
-)
-LANGS = ("es", "ca", "gl", "eu")
 PROXY = (100000, 100512)
 
 
@@ -102,6 +102,13 @@ def batches(start, end, batch):
         carry = (rows[used:], langs[used:]) if used < len(rows) else None
     if cursor != end or carry is not None:
         raise ValueError("Incomplete batch stream")
+
+
+def training_batches(start, end, batch):
+    """Fall back only for absent or out-of-range caches. Propagate validation errors."""
+    if end <= perf.SPEC["rows"] and perf.CACHE.exists():
+        return perf.mapped_batches(start, end, batch)
+    return batches(start, end, batch)
 
 
 def pack(rows, context):
@@ -190,6 +197,8 @@ def train(args):
         raise ValueError("Microbatch must divide batch and contain whole sequences (counts are rows)")
     if not 0 <= args.lang_weight <= 1 or not 0 < args.hasta_pct <= 100:
         raise ValueError("Invalid language interpolation or stop percentage")
+    if args.chunk_ce < 0:
+        raise ValueError("--chunk-ce must be nonnegative")
     torch.manual_seed(args.semilla)
     # Preflight on meta so invalid configurations cannot allocate GPU memory or fetch data.
     with torch.device("meta"):
@@ -207,10 +216,11 @@ def train(args):
     out.mkdir(exist_ok=True, parents=True)
     recipe = dict(plan=plan, model=json.loads(config.to_json_string(use_diff=False)), micro=micro,
                   seed=args.semilla, tile=args.tile, scaled_ema=args.scaled_ema, lang_weight=args.lang_weight,
-                  compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
+                  chunk_ce=args.chunk_ce, compile=compile_blocks, device=torch.cuda.get_device_name() if cuda else "cpu",
                   torch=str(torch.__version__), data=DATA, revision=REV, shards=list(SHA),
                   tokenizer=TOKENIZER_SHA, proxy=list(PROXY), precision="bf16" if cuda else "fp32",
-                  code={f: digest(Path(__file__).with_name(f)) for f in ("train.py", "modeling.py", "optim.py", "budget.py")})
+                  code={f: digest(Path(__file__).with_name(f)) for f in
+                        ("train.py", "modeling.py", "optim.py", "budget.py", "perf.py")})
     if (out/"resumen.json").exists():
         raise FileExistsError("Run already completed")
     if (out/"receta.json").exists() and json.loads((out/"receta.json").read_text()) != recipe:
@@ -222,6 +232,7 @@ def train(args):
     start, elapsed = restore(out, recipe, model, opt)
     if start >= stop:
         raise ValueError("Stop must follow the saved step")
+    ce_fn = partial(perf.chunk_ce, chunk=args.chunk_ce) if args.chunk_ce else None
     if compile_blocks:
         for layer in model.layers:
             layer.compile(dynamic=False)
@@ -229,14 +240,7 @@ def train(args):
     cuts = {v["step"]: int(p) for p, v in plan["cuts"].items()}
     t0 = time.monotonic() - elapsed
     with (out/"log.jsonl").open("a", buffering=1) as log:
-        loader = batches
-        try:
-            from resultados.research.perf_stage import CACHE as MMAP_CACHE, ROWS as MMAP_ROWS, mapped_batches
-            if MMAP_CACHE.is_dir() and stop*batch <= 2*MMAP_ROWS:
-                loader = mapped_batches
-        except ImportError:
-            pass
-        stream = loader(start*batch, stop*batch, batch)
+        stream = training_batches(start*batch, stop*batch, batch)
         for i, (offset, rows, langs) in zip(range(start, stop), stream, strict=True):
             if offset != i*batch or len(rows) != batch:
                 raise ValueError("Unexpected training row offset")
@@ -250,7 +254,7 @@ def train(args):
                 first = j*ROW_TOKENS//args.ctx
                 w = None if weights is None else weights[first:first+len(x)]
                 with torch.autocast(args.device, torch.bfloat16, enabled=cuda):
-                    part = model.objective(x, y, w) * (micro/batch)
+                    part = model.objective(x, y, w, ce_fn=ce_fn) * (micro/batch)
                 part.backward()
                 loss += part.detach()
             grad = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
@@ -305,6 +309,8 @@ def parser():
     ap.add_argument("--lang-weight", type=float, default=0.)
     ap.add_argument("--batch", type=int, help="Original rows/update (25, or 24 at context 2000)")
     ap.add_argument("--micro", type=int, help="Original rows/microbatch, even at context 2000")
+    ap.add_argument("--chunk-ce", type=int, default=0,
+                    help="Tokens per cross-entropy chunk (e.g. 2500), 0 uses standard CE")
     ap.add_argument("--steps", type=int, help="Full WSD plan, subject to both guards")
     stop = ap.add_mutually_exclusive_group()
     stop.add_argument("--hasta-pct", type=float, default=100.)

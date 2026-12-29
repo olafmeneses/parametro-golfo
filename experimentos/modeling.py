@@ -238,15 +238,19 @@ class CauceNext(PreTrainedModel):
         result = self.head(norm(x)), copy, self.gate(x).squeeze(-1).float() - 2
         return (*result, balance) if aux else result
 
-    def token_nll(self, ids, y):
+    def token_nll(self, ids, y, *, ce_fn=None):
         logits, copy, gate, balance = self.distributions(ids, True)
-        ce = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten(), reduction="none").view_as(y)
+        # Training can inject chunked CE without adding dependencies to HF exports.
+        if ce_fn is None:
+            ce = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten(), reduction="none").view_as(y)
+        else:
+            ce = ce_fn(logits, y).view_as(y)
         match = (copy * (ids[:, None, :] == y[:, :, None])).sum(-1)
         logp = torch.logaddexp(F.logsigmoid(-gate) - ce, F.logsigmoid(gate) + match.clamp_min(1e-30).log())
         return -logp, balance
 
-    def objective(self, ids, y, weights=None):
-        nll, balance = self.token_nll(ids, y)
+    def objective(self, ids, y, weights=None, *, ce_fn=None):
+        nll, balance = self.token_nll(ids, y, ce_fn=ce_fn)
         if weights is not None:
             nll = nll * weights
         return .001*balance + nll.mean()
